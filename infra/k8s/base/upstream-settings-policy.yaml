@@ -1,0 +1,30 @@
+# NGF UpstreamSettingsPolicy for the gateway Service.
+#
+# Mitigates the NGF 502 storm seen under k6 load: with NGINX defaults (max_fails=1,
+# fail_timeout=10s) a single reset upstream connection marks both gateway endpoints
+# unavailable for 10s. maxFails: 0 disables passive failure accounting entirely; the
+# keepalive settings reuse upstream connections (fewer resets) with a 60s idle timeout.
+# The gateway Node process keeps idle sockets open longer than that (65s keepAliveTimeout
+# and 66s headersTimeout in apps/ecommerce-gateway/src/main.ts).
+apiVersion: gateway.nginx.org/v1alpha1
+kind: UpstreamSettingsPolicy
+metadata:
+  name: gateway-upstream-settings
+  namespace: ecommerce
+  labels:
+    app.kubernetes.io/name: gateway
+    app.kubernetes.io/part-of: ecommerce
+spec:
+  targetRefs:
+    - group: ''
+      kind: Service
+      name: gateway
+  healthCheck:
+    passive:
+      # Disable passive health-check accounting so resets never eject an endpoint.
+      maxFails: 0
+  keepAlive:
+    connections: 64
+    requests: 1000
+    time: 5m
+    timeout: 60s

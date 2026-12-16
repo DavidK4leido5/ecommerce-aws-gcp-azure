@@ -1,0 +1,217 @@
+# ecommerce-showcase
+
+A local-first self-hosted ecommerce microservices showcase. The demo storefront brand is **Northstar Supply**.
+
+Three NestJS microservices talk over gRPC, run on Docker Desktop Kubernetes behind Gateway API + NGINX Gateway Fabric, store data in Postgres (one database per service), autoscale pods with HPA, and expose a Prometheus/Grafana dashboard built for a load-testing demo.
+
+This repo is currently the local phase. The self-hosted AWS/Terraform/CAPI deployment is the final phase and is not implemented yet; the intended design is outlined at the bottom.
+
+## Stack
+
+| Piece | Choice |
+|---|---|
+| Services | NestJS 12 (TypeScript), gRPC internal calls, REST gateway |
+| Data | PostgreSQL 17 in-cluster, Drizzle ORM + migrations, one DB per service |
+| Orchestration | Docker Desktop Kubernetes (single node, `docker-desktop` context) |
+| Ingress | Gateway API v1.7.0 + NGINX Gateway Fabric 2.9.2 |
+| Scaling | HPA (CPU) with metrics-server |
+| Observability | kube-prometheus-stack (Prometheus + Grafana), provisioned dashboard, PodMonitor |
+| Load test | k6 |
+| Package manager | pnpm workspace (apps + packages) |
+
+## Architecture
+
+```text
+Browser / k6
+    |  HTTP  http://localhost:8080 (port-forward)
+    v
+NGINX Gateway Fabric data plane
+    |  Gateway API: Gateway ecommerce-gateway -> HTTPRoute ecommerce
+    v
+gateway (http :3000) ----------------> gateway_db
+    |  gRPC
+    +--> inventory (:50051) -----------> inventory_db
+    +--> payments (:50051) ------------> payments_db
+                                    (mock provider by default, Stripe test adapter optional)
+```
+
+| Service | Folder | Protocol | Responsibility |
+|---|---|---|---|
+| gateway | `apps/ecommerce-gateway` | HTTP :3000 | Storefront UI, catalog, checkout orchestration, orders, metrics |
+| inventory | `apps/ecommerce-inventory` | gRPC :50051, HTTP :3000 for health/metrics | Stock, atomic reservations, confirm/release |
+| payments | `apps/ecommerce-payments` | gRPC :50051, HTTP :3000 for health/metrics | Idempotent payments, mock + Stripe providers |
+| contracts | `packages/contracts` | proto + TS types + demo catalog | Shared gRPC contracts and seed catalog |
+
+Checkout saga: create order -> reserve stock -> create payment -> confirm stock (paid) or release stock / fail order.
+
+## Prerequisites
+
+- Windows with Docker Desktop and its Kubernetes cluster enabled (`kubectl config current-context` = `docker-desktop`)
+- Node.js 24 and pnpm 12.6
+- `kubectl` on PATH
+- Helm 4.x and k6 2.x. Scripts look in `.tools/` first, then PATH. You can either install them (for example `winget install --id Helm.Helm -e` and `winget install --id GrafanaLabs.k6 -e`) or place `helm.exe` and `k6.exe` in `.tools/` (gitignored).
+
+## Quick start
+
+From the repo root:
+
+```powershell
+pnpm install
+pnpm local:up        # build images, install add-ons, deploy the stack from a clean state
+pnpm observe:install # install trimmed kube-prometheus-stack + PodMonitor + dashboard
+```
+
+Open the storefront:
+
+```powershell
+kubectl -n ecommerce port-forward svc/ecommerce-gateway-nginx 8080:80
+# then open http://localhost:8080
+```
+
+Open Grafana (local demo credentials):
+
+```powershell
+kubectl -n monitoring port-forward svc/monitoring-grafana 3001:80
+# http://localhost:3001  admin / admin  ->  Dashboards -> Ecommerce Showcase
+```
+
+Prometheus:
+
+```powershell
+kubectl -n monitoring port-forward svc/monitoring-kube-prometheus-prometheus 9090:9090
+# http://localhost:9090
+```
+
+## Load test and autoscaling demo
+
+With the storefront port-forward on `localhost:8080` running:
+
+```powershell
+pnpm load                              # default k6 load profile (~2 min, ~80 VUs, low checkout rate)
+powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -Mode smoke   # one quick request
+powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -CheckoutRate 0  # HPA-only, no stock consumed
+```
+
+Expected HPA behavior during the default load:
+
+- `gateway-hpa`: 1 -> 2 replicas at 60% CPU target
+- `inventory-hpa`: 1 -> 3 replicas at 60% CPU target
+- `payments`: fixed at 1 replica (no HPA)
+- After load stops, both return to 1 replica (scale-down stabilization plus HPA poll delay; roughly 1-2 minutes)
+
+```powershell
+kubectl -n ecommerce get hpa
+kubectl -n ecommerce get pods -o wide
+kubectl -n ecommerce get events --sort-by=.lastTimestamp | Select-Object -Last 20
+```
+
+The Grafana dashboard shows gateway request rate, error rate and p95 latency, inventory/payments gRPC rates and latency, checkout outcomes, HPA current/desired/max replicas, pod count, pod CPU, pending pods, node count, node CPU, and pod CPU vs requests.
+
+## Verify / test
+
+```powershell
+pnpm check   # typecheck + all unit tests + build
+```
+
+Unit tests (191 total, no database or network needed):
+
+- `@ecommerce/contracts`: 2
+- `@ecommerce/inventory`: 37
+- `@ecommerce/payments`: 40
+- `@ecommerce/gateway`: 112
+
+Live verification of the deployed local stack is documented in [docs/qa-report.md](docs/qa-report.md). Repeatable QA scripts live in `infra/qa/` (see `infra/qa/README.md`):
+
+```powershell
+# with the 8080 gateway port-forward running:
+node infra/qa/api-e2e.mjs                      # 56-check API/DB suite (toggles and restores mock decline)
+node infra/qa/load-verify.mjs --runs 3 --checkout-rate 0   # k6 load + HPA timeline + NGF logs + Prometheus targets
+```
+
+## Local operations
+
+```powershell
+pnpm local:status    # pods, deployments, services, jobs, HPA, Gateway/HTTPRoute, access commands
+pnpm local:down      # delete the ecommerce namespace (keeps add-ons and monitoring)
+pnpm local:up        # rebuild images and deploy again
+```
+
+`infra/scripts`:
+
+| Script | Purpose |
+|---|---|
+| `install-addons.ps1` | Gateway API CRDs, NGINX Gateway Fabric, metrics-server |
+| `build-images.ps1` | Build `ecommerce-gateway:local`, `ecommerce-inventory:local`, `ecommerce-payments:local` |
+| `deploy.ps1` | Apply local Kustomize overlay, run migration/seed Jobs, wait for rollouts and Gateway readiness |
+| `up.ps1` | `build-images` -> `install-addons` -> `deploy` |
+| `down.ps1` | Delete `ecommerce` namespace; `-All` also removes add-ons/monitoring |
+| `status.ps1` | Print current stack state and port-forward commands |
+
+The PodMonitor lives in namespace `monitoring` so `pnpm local:down` does not remove it and a later `pnpm local:up` resumes scraping automatically. `pnpm local:up` does not install the monitoring stack; run `pnpm observe:install` once.
+
+## Repository layout
+
+```text
+apps/
+  ecommerce-gateway/     HTTP API + storefront (public/) + checkout saga + tests
+  ecommerce-inventory/   gRPC inventory service + Postgres schema/migrations + tests
+  ecommerce-payments/    gRPC payments service + providers + Postgres schema/migrations + tests
+packages/
+  contracts/             proto files, shared gRPC helpers/types, demo catalog seed
+infra/
+  docker/Dockerfile.service   shared multi-stage image builder
+  k8s/base/                   app deployments, services, HPAs, Gateway/HTTPRoute, migration Jobs
+  k8s/overlays/local/         local Postgres, secrets, migration init-wait patch
+  scripts/                    local lifecycle scripts (PowerShell 5.1)
+  observability/              kube-prometheus-stack values, PodMonitor, dashboard JSON, install script
+  load/                       k6 load script and run wrapper
+  qa/                         repeatable API E2E and load/HPA verification scripts
+docs/
+  qa-report.md                independent verification report
+```
+
+## Service endpoints
+
+Via the Gateway API port-forward (`http://localhost:8080`):
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/` | Northstar Supply storefront |
+| GET | `/api/products` | 10 seeded products merged with live stock |
+| POST | `/api/checkout` | `{ items: [{ productId, quantity }], customerEmail?, idempotencyKey? }` |
+| GET | `/api/orders/:id` | Order receipt |
+| GET | `/healthz` | Gateway health |
+| GET | `/metrics` | Prometheus metrics |
+
+Checkout responses: `201` paid order, `200` idempotent replay, `400` validation/product not found, `402` payment declined, `409` insufficient stock, `5xx` downstream errors. See `apps/ecommerce-gateway/README.md` for full saga/edge-case behavior.
+
+## Design notes and current limits
+
+- Payments default to the deterministic `mock` provider so the demo and load tests need no external keys. A Stripe test-mode adapter (`PAYMENTS_PROVIDER=stripe`, `STRIPE_SECRET_KEY`) is implemented but not live-tested in this phase.
+- No auth/login, single currency (USD), no refunds, and no email receipts. If stock confirmation fails after a successful payment, the order is marked failed and the failure is logged (no automatic refund in v1).
+- Local Kubernetes is a single Docker Desktop node. HPA pod autoscaling is real and tested here. CAPI/CAPA node autoscaling (creating new EC2 VPSes from Kubernetes) is AWS-only and belongs to the final phase.
+- NGF uses an `UpstreamSettingsPolicy` for the gateway Service (`maxFails: 0` passive health check plus upstream keepalive), and the gateway Node HTTP server timeouts are aligned with it. This prevents a transient upstream reset from marking every gateway endpoint unavailable under load; see `infra/k8s/base/upstream-settings-policy.yaml` and the load notes in [docs/qa-report.md](docs/qa-report.md).
+- The Grafana gateway 5xx panel reflects errors emitted by the gateway itself. Edge-level 502s generated by NGF when no upstream is reachable are visible in NGF logs and k6 client metrics, not in gateway `/metrics`.
+- The Prometheus/Grafana stack is trimmed for Docker Desktop (12h retention, emptyDir, Alertmanager disabled, local admin/admin credentials). It is a demo setup, not production monitoring.
+- Local Postgres runs in-cluster with a 1 GiB PVC and demo credentials; AWS phase will use RDS PostgreSQL with per-service databases.
+- `demo` data (orders placed during QA/demo runs) persists in local Postgres until the namespace/PVC is removed (`pnpm local:down` deletes the namespace, including its PVC).
+
+## AWS phase (next, not implemented yet)
+
+Planned self-hosted target, built only after the local stack is accepted:
+
+```text
+Terraform: VPC, public subnets for nodes, private subnets for RDS, security groups, IAM,
+           manager EC2 t4g.medium + Elastic IP, RDS PostgreSQL db.t4g.micro, budgets
+
+Manager EC2 (K3s): CAPI + CAPA, HAProxy on the Elastic IP (workload API + ingress)
+Workload EC2 cluster created by CAPI:
+  1 control-plane EC2 (kubeadm), t4g.medium
+  gateway-md   (t4g.small, min 1, max 2)  -> gateway VPS pool
+  inventory-md (t4g.small, min 1, max 3)  -> inventory VPS pool
+  payments-md  (t4g.small, min 1, max 1)  -> payments VPS pool
+  Cluster Autoscaler with CAPI provider scales MachineDeployment replicas on Pending pods
+RDS: one PostgreSQL instance, databases gateway_db, inventory_db, payments_db
+```
+
+The service images, Kustomize base, HPA settings, Gateway API resources, Prometheus/Grafana stack, and k6 script are structured to be reused in the AWS phase.

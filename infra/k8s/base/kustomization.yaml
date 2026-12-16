@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Shared ecommerce workload manifests. Local specifics (Postgres, DB secrets,
+# migration ordering) live in overlays/local; a cloud overlay can reuse this base
+# by patching images, replicas, and secret/environment sources.
+resources:
+  - namespace.yaml
+  - gateway.yaml
+  - inventory.yaml
+  - payments.yaml
+  - hpa.yaml
+  - gateway-api.yaml
+  - upstream-settings-policy.yaml
+  - migrations.yaml

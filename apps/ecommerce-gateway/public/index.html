@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#14161a">
+  <title>Northstar Supply — Good tools for focused days</title>
+  <meta name="description" content="Northstar Supply is a self-hosted storefront running on NestJS, gRPC, and Kubernetes. Considered essentials for desk, studio, and slow mornings, fulfilled by live microservices.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Ccircle cx=%2732%27 cy=%2732%27 r=%2730%27 fill=%27%2314161a%27/%3E%3Cpath d=%27M32 9l5.6 17.4L55 32l-17.4 5.6L32 55l-5.6-17.4L9 32l17.4-5.6z%27 fill=%27%23e9a23b%27/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#collection">Skip to the collection</a>
+
+  <!-- Self-contained SVG sprite: product art, brand mark, and UI icons. No external assets. -->
+  <svg class="svg-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+    <defs>
+      <symbol id="glyph-brand" viewBox="0 0 64 64">
+        <circle cx="32" cy="32" r="29" fill="none" stroke="currentColor" stroke-width="2.4" opacity=".45"/>
+        <path d="M32 5l6.2 20.8L59 32l-20.8 6.2L32 59l-6.2-20.8L5 32l20.8-6.2z" fill="currentColor"/>
+        <path d="M32 5l6.2 20.8L32 32l-6.2-6.2z" fill="#ffffff" opacity=".34"/>
+      </symbol>
+      <symbol id="glyph-star" viewBox="0 0 64 64">
+        <g fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M32 8l5.4 18.6L56 32l-18.6 5.4L32 56l-5.4-18.6L8 32l18.6-5.4z"/>
+          <circle cx="32" cy="32" r="3" fill="currentColor" stroke="none"/>
+        </g>
+      </symbol>
+      <symbol id="glyph-headphones" viewBox="0 0 64 64">
+        <g fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M14 37v-5a18 18 0 0 1 36 0v5"/>
+          <rect x="8" y="32" width="12" height="21" rx="6"/>
+          <rect x="44" y="32" width="12" height="21" rx="6"/>
+          <path d="M14 41v4M50 41v4" opacity=".45"/>
+        </g>
+      </symbol>
+      <symbol id="glyph-keyboard" viewBox="0 0 64 64">
+        <g fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="5" y="17" width="54" height="30" rx="7"/>
+          <path d="M14 26h.01M23 26h.01M32 26h.01M41 26h.01M50 26h.01" stroke-width="3.8"/>
+          <path d="M14 34h.01M23 34h.01M32 34h.01M41 34h.01M50 34h.01" stroke-width="3.8"/>
+          <path d="M21 42h22"/>
+        </g>
+      </symbol>
+      <symbol id="glyph-pour-over" viewBox="0 0 64 64">
+        <g fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M22 8h20l-5 16H27z"/>
+          <path d="M27 24h10"/>
+          <path d="M19 28h26v19a6 6 0 0 1-6 6H25a6 6 0 0 1-6-6z"/>
+          <path d="M45 33h3a4.5 4.5 0 0 1 0 9h-3"/>
+          <path d="M29 35c1.5 2 1.5 4.5 0 6.5M35 35c1.5 2 1.5 4.5 0 6.5" opacity=".5"/>
+          <path d="M16 58h32" opacity=".45"/>
+        </g>
+      </symbol>
+      <symbol id="glyph-desk-mat" viewBox="0 0 64 64">
+        <g fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="7" y="17" width="50" height="30" rx="6"/>
+          <rect x="12" y="22" width="40" height="20" rx="3.5" stroke-dasharray="2.5 4.5" opacity=".55"/>
+          <path d="M32 27.5l1.7 3.8 3.8 1.7-3.8 1.7-1.7 3.8-1.7-3.8-3.8-1.7 3.8-1.7z" fill="currentColor" stroke="none" opacity=".75"/>
+        </g>
+      </symbol>
+      <symbol id="glyph-ssd" viewBox="0 0 64 64">
+        <g fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="17" y="7" width="30" height="50" rx="8"/>
+          <path d="M32 19l2.4 5.6L40 27l-5.6 2.4L32 35l-2.4-5.6L24 27l5.6-2.4z" fill="currentColor" stroke="none" opacity=".8"/>
+          <path d="M27 47h10" stroke-width="3.4"/>
+          <path d="M24 15h16" opacity=".35"/>
+        </g>
+      </symbol>
+      <symbol id="glyph-lamp" viewBox="0 0 64 64">
+        <g fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M10 56h26"/>
+          <path d="M23 56V30"/>
+          <path d="M23 30l18-22"/>
+          <path d="M36 8h10l8 15H28z"/>
+          <path d="M35 29v5M42 29v7M49 29v5" opacity=".55"/>
+          <path d="M34 15h14" opacity=".35"/>
+        </g>
+      </symbol>
+      <symbol id="glyph-mug" viewBox="0 0 64 64">
+        <g fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M15 21h29v23a9 9 0 0 1-9 9H24a9 9 0 0 1-9-9z"/>
+          <path d="M44 27h4a6 6 0 0 1 0 12h-4"/>
+          <path d="M15 29h29" opacity=".4"/>
+          <path d="M24 7c-2 3 2 4.5 0 7.5M32 7c-2 3 2 4.5 0 7.5M40 7c-2 3 2 4.5 0 7.5" opacity=".55"/>
+        </g>
+      </symbol>
+      <symbol id="glyph-earbuds" viewBox="0 0 64 64">
+        <g fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="22" cy="22" r="6.5"/>
+          <path d="M22 28.5V39"/>
+          <circle cx="42" cy="22" r="6.5"/>
+          <path d="M42 28.5V39"/>
+          <path d="M12 38h40v10a6 6 0 0 1-6 6H18a6 6 0 0 1-6-6z"/>
+          <path d="M26 47h12" opacity=".45"/>
+          <circle cx="22" cy="22" r="1.8" fill="currentColor" stroke="none" opacity=".75"/>
+          <circle cx="42" cy="22" r="1.8" fill="currentColor" stroke="none" opacity=".75"/>
+        </g>
+      </symbol>
+      <symbol id="glyph-laptop-stand" viewBox="0 0 64 64">
+        <g fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="18" y="7" width="28" height="19" rx="3"/>
+          <path d="M11 26h42l-4 6H15z"/>
+          <path d="M12 39h38l-7 15H9z"/>
+          <path d="M18 47h14" opacity=".4"/>
+        </g>
+      </symbol>
+      <symbol id="glyph-cable" viewBox="0 0 64 64">
+        <g fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="5" y="24" width="11" height="16" rx="4"/>
+          <rect x="48" y="24" width="11" height="16" rx="4"/>
+          <path d="M16 32c5 0 5-9 10-9s5 18 10 18 5-9 10-9h2"/>
+          <path d="M20 32h2M42 32h2" opacity=".5"/>
+          <path d="M27 22l2.6 2.6M36.4 39.4L39 42" opacity=".45"/>
+        </g>
+      </symbol>
+
+      <symbol id="icon-check" viewBox="0 0 24 24">
+        <g fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12.5l5 5L19.5 6.5"/></g>
+      </symbol>
+      <symbol id="icon-arrow" viewBox="0 0 24 24">
+        <g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15M13 6l6 6-6 6"/></g>
+      </symbol>
+      <symbol id="icon-bag" viewBox="0 0 24 24">
+        <g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 8.5h13l1.2 11.5H4.3z"/><path d="M9 8.5V6.8a3 3 0 0 1 6 0v1.7"/></g>
+      </symbol>
+      <symbol id="icon-plus" viewBox="0 0 24 24">
+        <g fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></g>
+      </symbol>
+      <symbol id="icon-minus" viewBox="0 0 24 24">
+        <g fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M5 12h14"/></g>
+      </symbol>
+      <symbol id="icon-close" viewBox="0 0 24 24">
+        <g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></g>
+      </symbol>
+      <symbol id="icon-refresh" viewBox="0 0 24 24">
+        <g fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4.5V10h-5.5"/></g>
+      </symbol>
+      <symbol id="icon-lock" viewBox="0 0 24 24">
+        <g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10.5" width="14" height="9.5" rx="2.5"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/></g>
+      </symbol>
+      <symbol id="icon-copy" viewBox="0 0 24 24">
+        <g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="8.5" y="8.5" width="11" height="11.5" rx="2.5"/><path d="M15.5 8.5V6.5A2.5 2.5 0 0 0 13 4H6.5A2.5 2.5 0 0 0 4 6.5V13a2.5 2.5 0 0 0 2.5 2.5h2"/></g>
+      </symbol>
+      <symbol id="icon-spark" viewBox="0 0 24 24">
+        <path d="M12 2.5l2.3 7.2 7.2 2.3-7.2 2.3L12 21.5l-2.3-7.2L2.5 12l7.2-2.3z" fill="currentColor"/>
+      </symbol>
+    </defs>
+  </svg>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#top" aria-label="Northstar Supply home">
+        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 64 64" focusable="false"><use href="#glyph-brand"></use></svg></span>
+        <span class="brand-name">Northstar <em>Supply</em></span>
+      </a>
+      <nav class="topnav" aria-label="Primary">
+        <a class="topnav-link" href="#collection">Collection</a>
+        <a class="topnav-link" href="#how">How it runs</a>
+        <button type="button" class="cart-toggle" id="cart-toggle" aria-controls="cart-panel" aria-expanded="false" aria-label="Open cart, empty">
+          <svg class="icon" aria-hidden="true"><use href="#icon-bag"></use></svg>
+          <span class="cart-toggle-label">Cart</span>
+          <span class="cart-count" id="cart-count" hidden>0</span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="wrap hero-inner">
+        <div class="hero-copy">
+          <p class="eyebrow eyebrow--light"><span class="pulse-dot" aria-hidden="true"></span> Open for orders · live storefront</p>
+          <h1 id="hero-title">Good tools for<br><em>focused days.</em></h1>
+          <p class="hero-lede">Considered essentials for desk, studio, and slow mornings. Every order is priced, reserved, and paid for by live microservices running on our own cluster.</p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#collection">Shop the collection <svg class="icon" aria-hidden="true"><use href="#icon-arrow"></use></svg></a>
+            <a class="btn btn-ghost" href="#how">How it runs</a>
+          </div>
+          <ul class="hero-facts" role="list">
+            <li><svg class="icon" aria-hidden="true"><use href="#icon-check"></use></svg> Stock reserved before payment</li>
+            <li><svg class="icon" aria-hidden="true"><use href="#icon-check"></use></svg> Idempotent checkout</li>
+            <li><svg class="icon" aria-hidden="true"><use href="#icon-check"></use></svg> Self-hosted on Kubernetes</li>
+          </ul>
+        </div>
+        <div class="hero-art" aria-hidden="true">
+          <svg class="compass" viewBox="0 0 480 480" focusable="false">
+            <circle cx="240" cy="240" r="218" class="compass-ring"/>
+            <circle cx="240" cy="240" r="170" class="compass-ring compass-ring--dashed"/>
+            <g class="compass-orbit">
+              <circle cx="240" cy="240" r="170" fill="none" stroke="rgba(247,242,232,.14)" stroke-width="1" stroke-dasharray="2 10"/>
+              <circle cx="240" cy="70" r="5" fill="#e9a23b"/>
+              <circle cx="110" cy="328" r="3" fill="#f7f2e8" opacity=".7"/>
+            </g>
+            <path d="M240 240 L240 132 L348 240 L240 348 L132 240 Z" class="compass-diamond"/>
+            <g class="compass-mini" transform="rotate(45 240 240)">
+              <path d="M240 118l15 107 107 15-107 15-15 107-15-107-107-15 107-15z"/>
+            </g>
+            <g class="compass-star">
+              <path class="facet facet--cream" d="M240 54L198 198L240 240Z"/>
+              <path class="facet facet--amber" d="M240 54L282 198L240 240Z"/>
+              <path class="facet facet--cream" d="M426 240L282 198L240 240Z"/>
+              <path class="facet facet--amber" d="M426 240L282 282L240 240Z"/>
+              <path class="facet facet--cream" d="M240 426L282 282L240 240Z"/>
+              <path class="facet facet--amber" d="M240 426L198 282L240 240Z"/>
+              <path class="facet facet--cream" d="M54 240L198 282L240 240Z"/>
+              <path class="facet facet--amber" d="M54 240L198 198L240 240Z"/>
+              <circle cx="240" cy="240" r="13" fill="#fbf7ef"/>
+              <circle cx="240" cy="240" r="7" fill="#e9a23b"/>
+            </g>
+            <g class="compass-sparkles">
+              <circle cx="62" cy="96" r="2.4" fill="#f7f2e8" opacity=".65"/>
+              <circle cx="410" cy="78" r="3" fill="#e9a23b" opacity=".9"/>
+              <circle cx="430" cy="392" r="2.4" fill="#f7f2e8" opacity=".55"/>
+              <circle cx="72" cy="420" r="2" fill="#e9a23b" opacity=".7"/>
+              <circle cx="390" cy="440" r="1.8" fill="#f7f2e8" opacity=".4"/>
+              <circle cx="22" cy="280" r="1.8" fill="#f7f2e8" opacity=".4"/>
+            </g>
+          </svg>
+        </div>
+      </div>
+    </section>
+
+    <div class="shop-layout">
+      <section class="collection" id="collection" aria-labelledby="collection-title">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow eyebrow-dark">The collection</p>
+            <h2 id="collection-title" tabindex="-1">Ten things worth keeping.</h2>
+          </div>
+          <p class="section-note">Small-batch essentials chosen for daily use. Stock comes live from the inventory service, so what you see is what is on the shelf.</p>
+        </div>
+        <div class="collection-toolbar">
+          <p class="stock-legend"><span class="legend-dot legend-dot--in" aria-hidden="true"></span> In stock <span class="legend-dot legend-dot--low" aria-hidden="true"></span> Low stock <span class="legend-dot legend-dot--out" aria-hidden="true"></span> Out of stock</p>
+          <button type="button" class="refresh-btn" id="refresh-products" aria-label="Refresh product availability">
+            <svg class="icon" aria-hidden="true"><use href="#icon-refresh"></use></svg>
+            <span>Refresh availability</span>
+          </button>
+        </div>
+        <p class="sr-only" id="collection-status" role="status" aria-live="polite"></p>
+        <div class="product-grid" id="product-grid" aria-busy="true"></div>
+        <div class="grid-error" id="grid-error" role="alert" hidden>
+          <div class="grid-error-art" aria-hidden="true"><svg viewBox="0 0 64 64" focusable="false"><use href="#glyph-star"></use></svg></div>
+          <h3>We couldn&rsquo;t load the collection.</h3>
+          <p id="grid-error-message">The storefront couldn&rsquo;t reach the catalog service.</p>
+          <button type="button" class="btn btn-ink btn-small" data-action="retry-products">Try again</button>
+        </div>
+      </section>
+
+      <aside class="cart-panel" id="cart-panel" aria-label="Shopping cart">
+        <header class="cart-head">
+          <div>
+            <p class="eyebrow eyebrow-dark">Your cart</p>
+            <h2 id="cart-heading" tabindex="-1">Order summary</h2>
+          </div>
+          <button type="button" class="cart-close" id="cart-close" aria-label="Close cart">
+            <svg class="icon" aria-hidden="true"><use href="#icon-close"></use></svg>
+          </button>
+        </header>
+        <div class="cart-scroll">
+          <div id="cart-items"></div>
+          <p class="cart-note" id="cart-note" hidden></p>
+        </div>
+        <form class="cart-foot" id="checkout-form" novalidate>
+          <div class="cart-total-row">
+            <span>Total</span>
+            <strong id="cart-total">$0.00</strong>
+          </div>
+          <p class="cart-total-note">Prices in USD. No hidden fees, no surprise shipping.</p>
+          <div class="field">
+            <label for="customer-email">Email address <span>optional</span></label>
+            <input id="customer-email" name="customerEmail" type="email" inputmode="email" autocomplete="email" placeholder="you@example.com" aria-describedby="email-hint">
+            <p class="field-hint" id="email-hint">Used for your order record and receipt. Leave blank to check out as a guest.</p>
+          </div>
+          <div class="cart-error" id="checkout-error" role="alert" tabindex="-1" hidden></div>
+          <button type="submit" class="btn btn-checkout" id="checkout-button" disabled>
+            <span class="btn-spinner" aria-hidden="true"></span>
+            <span id="checkout-label">Your cart is empty</span>
+          </button>
+          <p class="cart-secure"><svg class="icon" aria-hidden="true"><use href="#icon-lock"></use></svg> Stock is reserved before payment, then confirmed once payment succeeds. No double charges.</p>
+        </form>
+      </aside>
+    </div>
+
+    <section class="how" id="how" aria-labelledby="how-title">
+      <div class="how-inner">
+        <div class="how-head">
+          <div>
+            <p class="eyebrow eyebrow-dark">Under the hood</p>
+            <h2 id="how-title">A storefront with real plumbing.</h2>
+          </div>
+          <p class="how-copy">This page is served by a NestJS gateway. Catalog, stock, and payments live in separate services that talk gRPC over the cluster, and every order lands in Postgres. Prometheus scrapes the gateway&rsquo;s metrics while Grafana draws the picture.</p>
+        </div>
+        <ol class="pipeline" role="list">
+          <li class="pipeline-step">
+            <span class="pipeline-num">01</span>
+            <h3>Reserve</h3>
+            <p>Inventory locks stock for your order before any payment is attempted.</p>
+          </li>
+          <li class="pipeline-step">
+            <span class="pipeline-num">02</span>
+            <h3>Pay</h3>
+            <p>Payments authorizes the server-computed total with an idempotency key.</p>
+          </li>
+          <li class="pipeline-step">
+            <span class="pipeline-num">03</span>
+            <h3>Confirm</h3>
+            <p>Stock is committed only once payment succeeds. Declines release the hold.</p>
+          </li>
+          <li class="pipeline-step">
+            <span class="pipeline-num">04</span>
+            <h3>Record</h3>
+            <p>The order, line items, and payment reference are stored for your receipt.</p>
+          </li>
+        </ol>
+        <div class="stack-row" aria-label="Technology stack">
+          <span class="stack-chip">NestJS gateway</span>
+          <span class="stack-chip">gRPC inventory</span>
+          <span class="stack-chip">gRPC payments</span>
+          <span class="stack-chip">PostgreSQL</span>
+          <span class="stack-chip">Kubernetes + HPA</span>
+          <span class="stack-chip">Prometheus + Grafana</span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <div class="footer-brand">
+        <a class="brand" href="#top" aria-label="Northstar Supply home">
+          <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 64 64" focusable="false"><use href="#glyph-brand"></use></svg></span>
+          <span class="brand-name">Northstar <em>Supply</em></span>
+        </a>
+        <p>Considered goods for focused work, served by a small fleet of self-hosted microservices. Built as a showcase of NestJS, gRPC, and Kubernetes.</p>
+      </div>
+      <div class="footer-meta">
+        <p class="footer-label">Showcase stack</p>
+        <p>NestJS · gRPC · PostgreSQL · Kubernetes · Prometheus · Grafana</p>
+        <p class="footer-small">&copy; <span id="year">2026</span> Northstar Supply. Demo storefront, no real charges.</p>
+      </div>
+    </div>
+  </footer>
+
+  <div class="cart-overlay" id="cart-overlay" aria-hidden="true"></div>
+
+  <dialog class="receipt-dialog" id="receipt-dialog" aria-labelledby="receipt-title">
+    <div class="receipt-card">
+      <button type="button" class="receipt-close" id="receipt-close" aria-label="Close receipt">
+        <svg class="icon" aria-hidden="true"><use href="#icon-close"></use></svg>
+      </button>
+      <div class="receipt-head">
+        <span class="receipt-check" aria-hidden="true"><svg viewBox="0 0 24 24" focusable="false"><use href="#icon-check"></use></svg></span>
+        <p class="eyebrow eyebrow-dark">Order confirmed</p>
+        <h2 id="receipt-title">You&rsquo;re all set.</h2>
+        <p class="receipt-sub" id="receipt-sub">Stock is confirmed and payment is captured. Keep this receipt for your records.</p>
+      </div>
+      <div class="receipt-ticket">
+        <div class="receipt-meta">
+          <div class="receipt-meta-row"><span>Order number</span><span class="receipt-id-wrap"><code id="receipt-id"></code><button type="button" class="copy-btn" id="receipt-copy" aria-label="Copy order number"><svg class="icon" aria-hidden="true"><use href="#icon-copy"></use></svg></button></span></div>
+          <div><span>Status</span><span class="paid-pill" id="receipt-status">Paid</span></div>
+          <div><span>Payment reference</span><code id="receipt-payment-ref"></code></div>
+          <div><span>Customer email</span><span id="receipt-email" class="receipt-value"></span></div>
+          <div><span>Placed</span><span id="receipt-date" class="receipt-value"></span></div>
+        </div>
+        <div class="receipt-divider" aria-hidden="true"></div>
+        <ul class="receipt-items" id="receipt-items" role="list"></ul>
+        <div class="receipt-divider" aria-hidden="true"></div>
+        <div class="receipt-total"><span>Total paid</span><strong id="receipt-total"></strong></div>
+        <div class="receipt-barcode" aria-hidden="true"></div>
+      </div>
+      <p class="receipt-note">This receipt is also stored with the gateway so your order can be looked up again. No marketing email is sent.</p>
+      <button type="button" class="btn btn-ink btn-receipt" id="receipt-continue">Continue shopping</button>
+    </div>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

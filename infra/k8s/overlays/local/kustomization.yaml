@@ -1,0 +1,36 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Docker Desktop (local) overlay: adds single-replica Postgres, local DB secrets, and a
+# migration ordering tweak. App workloads, HPAs, Gateway API resources and migration Jobs
+# all live in ../../base.
+resources:
+  - ../../base
+  - postgres.yaml
+  - secrets.yaml
+
+# Local-only: migration Jobs run in the same namespace as the local Postgres, so make them
+# wait for it to accept connections before running migrate+seed. This keeps a plain
+# `kubectl apply -k` safe even when Postgres is still starting.
+patches:
+  - target:
+      kind: Job
+      labelSelector: app.kubernetes.io/component=migration
+    patch: |-
+      - op: add
+        path: /spec/template/spec/initContainers
+        value:
+          - name: wait-for-postgres
+            image: postgres:17-alpine
+            imagePullPolicy: IfNotPresent
+            command:
+              - sh
+              - -c
+              - until pg_isready -h postgres -p 5432 -U postgres >/dev/null 2>&1; do echo waiting for postgres; sleep 2; done
+            resources:
+              requests:
+                cpu: 10m
+                memory: 16Mi
+              limits:
+                cpu: 100m
+                memory: 64Mi

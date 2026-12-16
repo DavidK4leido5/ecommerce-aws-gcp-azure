@@ -1,0 +1,111 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payments
+  namespace: ecommerce
+  labels:
+    app.kubernetes.io/name: payments
+    app.kubernetes.io/part-of: ecommerce
+    app.kubernetes.io/component: payments
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: payments
+      app.kubernetes.io/part-of: ecommerce
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: payments
+        app.kubernetes.io/part-of: ecommerce
+        app.kubernetes.io/component: payments
+        # Selected by the observability PodMonitor (port name 'http', path /metrics).
+        metrics: enabled
+    spec:
+      containers:
+        - name: payments
+          image: ecommerce-payments:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3000
+              protocol: TCP
+            - name: grpc
+              containerPort: 50051
+              protocol: TCP
+          env:
+            - name: PORT
+              value: "3000"
+            - name: GRPC_PORT
+              value: "50051"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: payments-db
+                  key: DATABASE_URL
+            - name: PAYMENTS_PROVIDER
+              value: mock
+            - name: MOCK_PAYMENT_OUTCOME
+              value: success
+            # Local demo stays on the mock provider. Only used when PAYMENTS_PROVIDER=stripe;
+            # optional: true keeps the pod running when the secret has not been created.
+            #   kubectl -n ecommerce create secret generic payments-stripe --from-literal=STRIPE_SECRET_KEY=sk_test_...
+            - name: STRIPE_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: payments-stripe
+                  key: STRIPE_SECRET_KEY
+                  optional: true
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 3000
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      terminationGracePeriodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: payments
+  namespace: ecommerce
+  labels:
+    app.kubernetes.io/name: payments
+    app.kubernetes.io/part-of: ecommerce
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: payments
+    app.kubernetes.io/part-of: ecommerce
+  ports:
+    - name: grpc
+      port: 50051
+      targetPort: grpc
+      protocol: TCP
+    - name: http
+      port: 3000
+      targetPort: http
+      protocol: TCP

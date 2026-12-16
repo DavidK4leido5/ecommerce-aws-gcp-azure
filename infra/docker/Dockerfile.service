@@ -1,0 +1,62 @@
+# syntax=docker/dockerfile:1
+
+# Shared multi-stage image for the ecommerce services.
+# Build context is the repository root:
+#   docker build -f infra/docker/Dockerfile.service --build-arg SERVICE=ecommerce-gateway -t ecommerce-gateway:local .
+# Valid SERVICE values: ecommerce-gateway | ecommerce-inventory | ecommerce-payments
+# Run with: WORKDIR /repo/apps/<SERVICE>, CMD node dist/main.js
+# The runtime stage copies the built workspace so pnpm workspace symlinks,
+# @ecommerce/contracts (dist + proto), app dist, drizzle migrations and gateway public/
+# all resolve exactly as they do locally.
+
+ARG NODE_IMAGE=node:24-alpine
+
+FROM ${NODE_IMAGE} AS build
+ENV CI=true
+WORKDIR /repo
+
+# corepack provides the pinned pnpm. Disable pnpm's own package-manager self-download:
+# corepack already activates pnpm 12.6.0, and the self-download is an extra network
+# dependency at build time.
+RUN corepack enable \
+ && corepack prepare pnpm@12.6.0 --activate \
+ && printf 'manage-package-manager-versions=false\n' > /root/.npmrc \
+ && printf 'manage-package-manager-versions=false\n' > .npmrc
+
+# Install dependencies from the lockfile first so this layer is cached across services
+# and across source-only changes.
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
+COPY packages/contracts/package.json packages/contracts/
+COPY apps/ecommerce-gateway/package.json apps/ecommerce-gateway/
+COPY apps/ecommerce-inventory/package.json apps/ecommerce-inventory/
+COPY apps/ecommerce-payments/package.json apps/ecommerce-payments/
+RUN pnpm install --frozen-lockfile
+
+# Sources (node_modules and dist are excluded by the root .dockerignore).
+COPY packages/contracts packages/contracts
+COPY apps/ecommerce-gateway apps/ecommerce-gateway
+COPY apps/ecommerce-inventory apps/ecommerce-inventory
+COPY apps/ecommerce-payments apps/ecommerce-payments
+
+# SERVICE is declared here (not earlier) so the install layer above stays shared by all
+# three service images.
+ARG SERVICE
+RUN case "$SERVICE" in \
+      ecommerce-gateway|ecommerce-inventory|ecommerce-payments) ;; \
+      *) echo "ERROR: SERVICE must be ecommerce-gateway, ecommerce-inventory, or ecommerce-payments (got '$SERVICE')" >&2; exit 1 ;; \
+    esac \
+ && pnpm --filter @ecommerce/contracts build \
+ && pnpm --filter "./apps/${SERVICE}" build
+
+FROM ${NODE_IMAGE} AS runtime
+ARG SERVICE
+ENV NODE_ENV=production \
+    PORT=3000
+WORKDIR /repo
+
+# Copy the built workspace: node_modules (with workspace symlinks), packages/contracts
+# dist + proto, and every app's dist, drizzle migrations, and public assets.
+COPY --from=build /repo /repo
+WORKDIR /repo/apps/${SERVICE}
+EXPOSE 3000 50051
+CMD ["node", "dist/main.js"]

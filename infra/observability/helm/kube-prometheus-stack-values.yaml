@@ -1,0 +1,178 @@
+# Trimmed kube-prometheus-stack values for Docker Desktop Kubernetes (single node, ~7.4 GB RAM).
+# Installed by infra/observability/install.ps1 as release "monitoring" in namespace "monitoring".
+# Chart pinned to prometheus-community/kube-prometheus-stack 96.3.0 (Prometheus Operator v0.95.2, Prometheus v3.17.0).
+#
+# What stays on: Prometheus, Grafana, Prometheus Operator, kube-state-metrics, node-exporter, kubelet + cAdvisor.
+# What is trimmed: Alertmanager, bundled Grafana dashboards, default alerting/recording rules, and
+# control-plane scrapes (apiserver/etcd/scheduler/controller-manager/kube-proxy/coreDNS) that are noisy
+# and not needed for the ecommerce showcase.
+
+crds:
+  enabled: true
+  upgradeJob:
+    enabled: false
+
+# No alerting in the local demo: skip all bundled alert/recording rules to save Prometheus CPU/RAM.
+defaultRules:
+  create: false
+
+alertmanager:
+  enabled: false
+
+grafana:
+  enabled: true
+  # Local demo credentials. Documented in infra/observability/README.md.
+  adminUser: admin
+  adminPassword: admin
+  # No bundled Kubernetes dashboards; only the ecommerce dashboard ConfigMap is sidecar-loaded.
+  defaultDashboardsEnabled: false
+  testFramework:
+    enabled: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  # Target ~70% of the 512Mi limit for the Go heap (358MiB) so RSS stays comfortably inside the
+  # limit and Grafana does not creep toward OOM during long dashboard sessions on the 7.4 GB VM.
+  goMemLimit:
+    enabled: true
+    factor: 0.7
+  grafana.ini:
+    analytics:
+      check_for_updates: false
+      check_for_plugin_updates: false
+      reporting_enabled: false
+  sidecar:
+    resources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+      limits:
+        cpu: 100m
+        memory: 192Mi
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+      # Discover dashboard ConfigMaps in every namespace (install.ps1 puts ours in "monitoring").
+      searchNamespace: ALL
+      provider:
+        allowUiUpdates: false
+    datasources:
+      enabled: true
+      defaultDatasourceEnabled: true
+      isDefaultDatasource: true
+      name: Prometheus
+      uid: prometheus
+      alertmanager:
+        enabled: false
+
+# Control-plane scrapes are disabled: Docker Desktop exposes only a subset of them and the ecommerce
+# dashboard relies on kubelet/cAdvisor, kube-state-metrics, node-exporter and the app PodMonitor instead.
+kubeApiServer:
+  enabled: false
+kubeControllerManager:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeEtcd:
+  enabled: false
+kubeProxy:
+  enabled: false
+coreDns:
+  enabled: false
+kubeDns:
+  enabled: false
+
+# Kept on: kubelet + cAdvisor (container CPU/memory), kube-state-metrics (pods, deployments, HPA, nodes),
+# node-exporter (node CPU).
+kubelet:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+    kubelet: true
+    cAdvisor: true
+    # Kubelet probe metrics are not needed by the ecommerce dashboard.
+    probes: false
+    interval: 15s
+    scrapeTimeout: 10s
+
+kubeStateMetrics:
+  enabled: true
+
+kube-state-metrics:
+  resources:
+    requests:
+      cpu: 20m
+      memory: 64Mi
+    limits:
+      cpu: 150m
+      memory: 256Mi
+
+nodeExporter:
+  enabled: true
+
+prometheus-node-exporter:
+  # Docker Desktop rejects the host rootfs mount (/ -> /host/root): "path / is mounted on / but it is
+  # not a shared or slave mount". /proc and /sys still mount read-only, which is enough for node CPU,
+  # memory and load metrics. Filesystem metrics are omitted.
+  hostRootFsMount:
+    enabled: false
+  resources:
+    requests:
+      cpu: 20m
+      memory: 32Mi
+    limits:
+      cpu: 100m
+      memory: 96Mi
+
+prometheusOperator:
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+  prometheusConfigReloader:
+    resources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+      limits:
+        cpu: 100m
+        memory: 64Mi
+
+prometheus:
+  enabled: true
+  prometheusSpec:
+    # Short local retention: enough for a load-test demo, bounded disk usage (emptyDir storage).
+    retention: 12h
+    retentionSize: 1GB
+    scrapeInterval: 15s
+    scrapeTimeout: 10s
+    evaluationInterval: 30s
+    # Discover every ServiceMonitor and PodMonitor in every namespace, regardless of Helm release labels.
+    # This is what lets our ecommerce PodMonitor (in namespace monitoring, targeting ecommerce pods labeled
+# metrics=enabled via namespaceSelector) be picked up.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    serviceMonitorSelector: {}
+    serviceMonitorNamespaceSelector: {}
+    podMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelector: {}
+    podMonitorNamespaceSelector: {}
+    resources:
+      requests:
+        cpu: 100m
+        memory: 384Mi
+      limits:
+        cpu: 750m
+        memory: 1Gi
+
+thanosRuler:
+  enabled: false
+windowsMonitoring:
+  enabled: false

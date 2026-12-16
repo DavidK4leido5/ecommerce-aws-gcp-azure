@@ -1,0 +1,95 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: ecommerce
+  labels:
+    app.kubernetes.io/name: gateway
+    app.kubernetes.io/part-of: ecommerce
+    app.kubernetes.io/component: gateway
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gateway
+      app.kubernetes.io/part-of: ecommerce
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: gateway
+        app.kubernetes.io/part-of: ecommerce
+        app.kubernetes.io/component: gateway
+        # Selected by the observability PodMonitor (port name 'http', path /metrics).
+        metrics: enabled
+    spec:
+      containers:
+        - name: gateway
+          image: ecommerce-gateway:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3000
+              protocol: TCP
+          env:
+            - name: PORT
+              value: "3000"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: gateway-db
+                  key: DATABASE_URL
+            - name: INVENTORY_GRPC_URL
+              value: inventory:50051
+            - name: PAYMENTS_GRPC_URL
+              value: payments:50051
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 3000
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              # Raised from 500m so the gateway does not throttle at its CPU limit under k6 load.
+              # Requests stay at 100m so the HPA (60% target) still scales on CPU utilization.
+              cpu: 1000m
+              memory: 512Mi
+      terminationGracePeriodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: ecommerce
+  labels:
+    app.kubernetes.io/name: gateway
+    app.kubernetes.io/part-of: ecommerce
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: gateway
+    app.kubernetes.io/part-of: ecommerce
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP

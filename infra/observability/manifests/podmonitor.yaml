@@ -1,0 +1,30 @@
+# PodMonitor for the ecommerce application pods (gateway, inventory, payments).
+# Lives in namespace monitoring (not ecommerce) so deleting/recreating the ecommerce namespace
+# (infra/scripts/down.ps1 and up.ps1) does not remove it. namespaceSelector scopes scraping to
+# pods in ecommerce, so the PodMonitor survives stack restarts and resumes scraping automatically.
+# Applied by infra/observability/install.ps1, which also removes a legacy copy in ecommerce.
+# Prometheus runs with podMonitorSelectorNilUsesHelmValues=false and podMonitorNamespaceSelector={},
+# so it discovers this PodMonitor in namespace monitoring.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: ecommerce-services
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: ecommerce
+    app.kubernetes.io/component: observability
+spec:
+  # Scrape every pod in the ecommerce namespace that opts in with the metrics=enabled label.
+  namespaceSelector:
+    matchNames:
+      - ecommerce
+  selector:
+    matchLabels:
+      metrics: enabled
+  podMetricsEndpoints:
+    - port: http
+      path: /metrics
+      scheme: http
+      interval: 15s
+      scrapeTimeout: 10s
+      honorLabels: true
