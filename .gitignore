@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+.turbo/
+*.log
+.env
+.env.*
+!.env.example
+*.local
+docs/scratch/
+.kubeconfig
+*.kubeconfig
+infra/observability/rendered/
+.tools/

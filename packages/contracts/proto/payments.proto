@@ -1,0 +1,32 @@
+syntax = "proto3";
+
+package ecommerce.payments.v1;
+
+service Payments {
+  rpc CreatePayment(CreatePaymentRequest) returns (Payment);
+  rpc GetPayment(GetPaymentRequest) returns (Payment);
+}
+
+message CreatePaymentRequest {
+  string order_id = 1;
+  int32 amount_cents = 2;
+  string currency = 3;
+  string idempotency_key = 4;
+}
+
+message GetPaymentRequest {
+  string order_id = 1;
+}
+
+message Payment {
+  string id = 1;
+  string order_id = 2;
+  int32 amount_cents = 3;
+  string currency = 4;
+  string status = 5;
+  string provider = 6;
+  string provider_reference = 7;
+  string failure_reason = 8;
+  string created_at = 9;
+  string updated_at = 10;
+}
