@@ -1,4 +1,4 @@
-# ecommerce-showcase
+# ecommerce-aws-gcp-azure
 
 A local-first self-hosted ecommerce microservices showcase. The demo storefront brand is **Northstar Supply**.
 
@@ -113,12 +113,12 @@ The Grafana dashboard shows gateway request rate, error rate and p95 latency, in
 pnpm check   # typecheck + all unit tests + build
 ```
 
-Unit tests (191 total, no database or network needed):
+Unit tests (224 total, no database or network needed):
 
 - `@ecommerce/contracts`: 2
 - `@ecommerce/inventory`: 37
 - `@ecommerce/payments`: 40
-- `@ecommerce/gateway`: 112
+- `@ecommerce/gateway`: 145
 
 Live verification of the deployed local stack is documented in [docs/qa-report.md](docs/qa-report.md). Repeatable QA scripts live in `infra/qa/` (see `infra/qa/README.md`):
 

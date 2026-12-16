@@ -1,0 +1,63 @@
+name: Deploy storefront to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/ecommerce-gateway/public/**'
+      - 'scripts/build-pages.mjs'
+      - '.github/workflows/frontend-pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Assemble static storefront
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Build Pages artifact
+        env:
+          # Repository variable: Settings -> Secrets and variables -> Actions -> Variables.
+          # Value: the Terraform output cloudfront_api_url, e.g. https://dxxxx.cloudfront.net
+          API_BASE_URL: ${{ vars.API_BASE_URL }}
+        run: |
+          if [ -z "$API_BASE_URL" ]; then
+            echo "::warning title=API_BASE_URL is not set::The storefront will call /api on the Pages origin. Set the API_BASE_URL repository variable and re-run this workflow."
+          fi
+          node scripts/build-pages.mjs --out _site
+          echo '--- built files ---'
+          ls -la _site
+          echo '--- generated config.js ---'
+          cat _site/config.js
+      - name: Configure Pages
+        uses: actions/configure-pages@v6
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

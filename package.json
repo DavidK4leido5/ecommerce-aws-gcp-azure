@@ -1,8 +1,8 @@
 {
-  "name": "ecommerce-showcase",
+  "name": "ecommerce-aws-gcp-azure",
   "version": "0.0.0",
   "private": true,
-  "description": "Self-hosted ecommerce microservices showcase: NestJS, gRPC, Kubernetes, HPA, Grafana, and eventually CAPI on EC2",
+  "description": "Self-hosted ecommerce microservices showcase: NestJS, gRPC, Kubernetes, HPA, Grafana, GitHub Pages storefront, Amazon RDS, and self-hosted EC2/K3s + CAPI/CAPA on AWS",
   "packageManager": "pnpm@12.6.0",
   "engines": {
     "node": ">=24"
@@ -19,7 +19,8 @@
     "local:down": "powershell -NoProfile -ExecutionPolicy Bypass -File infra/scripts/down.ps1",
     "local:status": "powershell -NoProfile -ExecutionPolicy Bypass -File infra/scripts/status.ps1",
     "observe:install": "powershell -NoProfile -ExecutionPolicy Bypass -File infra/observability/install.ps1",
-    "load": "powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1"
+    "load": "powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1",
+    "frontend:build": "node scripts/build-pages.mjs"
   },
   "devDependencies": {
     "typescript": "catalog:"

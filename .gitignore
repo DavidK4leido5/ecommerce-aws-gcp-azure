@@ -12,3 +12,15 @@ docs/scratch/
 *.kubeconfig
 infra/observability/rendered/
 .tools/
+
+# AWS Terraform state, provider cache, local deployment outputs, and rendered templates
+infra/aws/generated/
+infra/aws/**/rendered/
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+!*.tfvars.example
+crash.log
+*.pem

@@ -1,4 +1,7 @@
-/* Northstar Supply storefront. Self-contained styles: no external fonts, images, or requests. */
+/* Northstar Supply storefront. Self-contained styles: no external fonts, images, or requests.
+ * Loaded through a relative <link> (styles.css), with no root-relative url() references, so the
+ * same file works at / behind the gateway and under a subpath such as
+ * /ecommerce-aws-gcp-azure/ on GitHub Pages. */
 
 :root {
   --ink: #16181d;

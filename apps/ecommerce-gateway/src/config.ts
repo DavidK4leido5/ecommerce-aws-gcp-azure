@@ -4,11 +4,15 @@ export const DEFAULT_PORT = 3000;
 export const DEFAULT_INVENTORY_GRPC_URL = 'inventory:50051';
 export const DEFAULT_PAYMENTS_GRPC_URL = 'payments:50051';
 
+import { parseCorsOrigins } from './cors';
+
 export interface GatewayConfig {
   port: number;
   databaseUrl: string;
   inventoryGrpcUrl: string;
   paymentsGrpcUrl: string;
+  /** Browser origins allowed to call the API cross-origin; empty = same-origin only. */
+  corsOrigins: string[];
 }
 
 export function requireDatabaseUrl(env: NodeJS.ProcessEnv = process.env): string {
@@ -38,5 +42,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     databaseUrl: requireDatabaseUrl(env),
     inventoryGrpcUrl: env.INVENTORY_GRPC_URL?.trim() || DEFAULT_INVENTORY_GRPC_URL,
     paymentsGrpcUrl: env.PAYMENTS_GRPC_URL?.trim() || DEFAULT_PAYMENTS_GRPC_URL,
+    corsOrigins: parseCorsOrigins(env.CORS_ORIGINS),
   };
 }

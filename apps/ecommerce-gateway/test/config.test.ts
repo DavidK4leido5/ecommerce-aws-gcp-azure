@@ -10,12 +10,13 @@ import {
 const DB = 'postgres://postgres:postgres@localhost:5432/gateway_db';
 
 describe('loadConfig', () => {
-  it('applies defaults for PORT and gRPC URLs', () => {
+  it('applies defaults for PORT, gRPC URLs, and CORS', () => {
     expect(loadConfig({ DATABASE_URL: DB })).toEqual({
       port: DEFAULT_PORT,
       databaseUrl: DB,
       inventoryGrpcUrl: DEFAULT_INVENTORY_GRPC_URL,
       paymentsGrpcUrl: DEFAULT_PAYMENTS_GRPC_URL,
+      corsOrigins: [],
     });
     expect(DEFAULT_PORT).toBe(3000);
     expect(DEFAULT_INVENTORY_GRPC_URL).toBe('inventory:50051');
@@ -29,12 +30,14 @@ describe('loadConfig', () => {
         PORT: '8080',
         INVENTORY_GRPC_URL: '  inventory:6000  ',
         PAYMENTS_GRPC_URL: 'payments:6001',
+        CORS_ORIGINS: ' https://davidk4leido5.github.io/ , http://localhost:3000 , https://davidk4leido5.github.io ',
       }),
     ).toEqual({
       port: 8080,
       databaseUrl: DB,
       inventoryGrpcUrl: 'inventory:6000',
       paymentsGrpcUrl: 'payments:6001',
+      corsOrigins: ['https://davidk4leido5.github.io', 'http://localhost:3000'],
     });
   });
 
@@ -42,6 +45,23 @@ describe('loadConfig', () => {
     const config = loadConfig({ DATABASE_URL: DB, INVENTORY_GRPC_URL: '  ', PAYMENTS_GRPC_URL: '' });
     expect(config.inventoryGrpcUrl).toBe(DEFAULT_INVENTORY_GRPC_URL);
     expect(config.paymentsGrpcUrl).toBe(DEFAULT_PAYMENTS_GRPC_URL);
+  });
+
+  it('leaves CORS disabled for unset or blank CORS_ORIGINS and parses comma-separated origins', () => {
+    expect(loadConfig({ DATABASE_URL: DB }).corsOrigins).toEqual([]);
+    expect(loadConfig({ DATABASE_URL: DB, CORS_ORIGINS: '' }).corsOrigins).toEqual([]);
+    expect(loadConfig({ DATABASE_URL: DB, CORS_ORIGINS: '   ,  ' }).corsOrigins).toEqual([]);
+    expect(loadConfig({ DATABASE_URL: DB, CORS_ORIGINS: 'https://davidk4leido5.github.io' }).corsOrigins).toEqual([
+      'https://davidk4leido5.github.io',
+    ]);
+  });
+
+  it('fails fast on invalid CORS_ORIGINS entries', () => {
+    expect(() => loadConfig({ DATABASE_URL: DB, CORS_ORIGINS: 'not-an-origin' })).toThrow('CORS_ORIGINS');
+    expect(() => loadConfig({ DATABASE_URL: DB, CORS_ORIGINS: 'https://davidk4leido5.github.io/ecommerce-aws-gcp-azure/' })).toThrow(
+      'CORS_ORIGINS',
+    );
+    expect(() => loadConfig({ DATABASE_URL: DB, CORS_ORIGINS: '*' })).toThrow('CORS_ORIGINS');
   });
 
   it('fails fast with a clear error when DATABASE_URL is missing or blank', () => {

@@ -1,4 +1,9 @@
-/* Northstar Supply storefront. Vanilla JS, no dependencies, relative /api paths. */
+/* Northstar Supply storefront. Vanilla JS, no dependencies.
+ *
+ * Works same-origin behind the gateway (empty apiBaseUrl -> relative /api/... paths) and as a
+ * static GitHub Pages site: config.js sets window.__NORTHSTAR_CONFIG__.apiBaseUrl to the public
+ * gateway/API origin, and all API URLs are built from it with trailing slashes trimmed.
+ */
 (function () {
   'use strict';
 
@@ -7,6 +12,37 @@
   var MAX_ITEM_QUANTITY = 99;
   var EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   var TOAST_MS = 2600;
+
+  /* ---------- API base configuration ---------- */
+
+  // Resolves window.__NORTHSTAR_CONFIG__.apiBaseUrl: trim whitespace and trailing slashes;
+  // empty, blank, '/', or an invalid value means same-origin (''), keeping relative /api/... URLs.
+  function resolveApiBaseUrl(config) {
+    var raw = config && typeof config === 'object' && typeof config.apiBaseUrl === 'string'
+      ? config.apiBaseUrl.trim()
+      : '';
+    if (raw === '' || raw === '/') return '';
+    return raw.replace(/\/+$/, '');
+  }
+
+  function readApiBaseUrl() {
+    var config = typeof window !== 'undefined' && window ? window.__NORTHSTAR_CONFIG__ : undefined;
+    return resolveApiBaseUrl(config);
+  }
+
+  function buildApiUrl(pathname, baseUrl) {
+    var path = String(pathname || '');
+    if (path.charAt(0) !== '/') path = '/' + path;
+    var base = typeof baseUrl === 'string' ? baseUrl.replace(/\/+$/, '') : '';
+    return base + path;
+  }
+
+  // Resolved once at startup, after config.js has run and before any API call.
+  var API_BASE_URL = readApiBaseUrl();
+
+  function apiUrl(pathname) {
+    return buildApiUrl(pathname, API_BASE_URL);
+  }
 
   var GLYPH_RULES = [
     ['earbud', 'glyph-earbuds'],
@@ -492,7 +528,7 @@
       renderCart();
     }
     try {
-      var response = await fetch('/api/products', { headers: { Accept: 'application/json' }, cache: 'no-store' });
+      var response = await fetch(apiUrl('/api/products'), { headers: { Accept: 'application/json' }, cache: 'no-store' });
       var payload = await readJson(response);
       if (!response.ok || !payload || !Array.isArray(payload.products)) {
         var message = payload && typeof payload.message === 'string' && payload.message ? payload.message : 'The collection could not be loaded.';
@@ -851,7 +887,7 @@
 
     var response = null;
     try {
-      response = await fetch('/api/checkout', {
+      response = await fetch(apiUrl('/api/checkout'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify(payload)
@@ -1010,4 +1046,9 @@
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
   else init();
+
+  // Test seam for the Vitest suite (plain browser loads never define `module`).
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = { resolveApiBaseUrl: resolveApiBaseUrl, readApiBaseUrl: readApiBaseUrl, buildApiUrl: buildApiUrl };
+  }
 })();

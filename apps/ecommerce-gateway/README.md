@@ -14,6 +14,7 @@ calls the inventory and payments services over gRPC, and persists orders in
 | `INVENTORY_GRPC_URL` | `inventory:50051` | Inventory service address. |
 | `PAYMENTS_GRPC_URL` | `payments:50051` | Payments service address. |
 | `PROTO_DIR` | contracts `proto/` | Optional override read by `@ecommerce/contracts` `protoPath()`. |
+| `CORS_ORIGINS` | unset (no CORS) | Comma-separated browser origins allowed to call the API cross-origin, e.g. `https://davidk4leido5.github.io`. Scheme + host + optional port only (no path, wildcard, or credentials); trimmed, normalized, deduplicated. Unset/blank disables CORS entirely (same-origin only); invalid entries fail startup with a clear error. |
 
 The gateway starts even when Postgres or the gRPC services are temporarily
 unreachable (`/healthz` stays green); DB and upstream failures are reported on
@@ -21,6 +22,8 @@ the affected requests as JSON errors. gRPC channels connect lazily and every
 RPC has a 5s deadline.
 
 After `app.listen`, `src/http-server.ts` sets the Node HTTP server `keepAliveTimeout = 65000` ms and `headersTimeout = 66000` ms (longer than NGF's upstream keepalive timeout) while leaving `requestTimeout` at the Node default. This keeps NGF's upstream keepalive pool from seeing idle-socket resets under load; `test/http-server.test.ts` covers the values.
+
+Cross-origin browser access is opt-in through `CORS_ORIGINS` (`src/cors.ts`). When it is unset or blank the gateway does not call `enableCors` at all, so the storefront served from `/` and local tooling stay same-origin only. When origins are listed, Nest enables CORS for `GET`, `POST`, and `OPTIONS` with `Content-Type` and `Accept` allowed and credentials disabled; unlisted origins receive no `Access-Control-Allow-Origin` header. See [Static deployment (GitHub Pages)](#static-deployment-github-pages).
 
 ```powershell
 # from the repo root
@@ -117,7 +120,7 @@ Route labels use the Express route pattern (`/api/products`, `/api/checkout`, `/
 
 ## Storefront (`public/`)
 
-`index.html`, `styles.css`, `app.js`: self-contained (no CDNs, external fonts, or images; inline SVG sprite and CSS art), vanilla JS, relative `/api/...` fetches.
+`index.html`, `styles.css`, `config.js`, `app.js`: self-contained (no CDNs, external fonts, or images; inline SVG sprite and CSS art), vanilla JS. All asset references are relative (`styles.css`, `config.js`, `app.js`), and API URLs are built from `window.__NORTHSTAR_CONFIG__.apiBaseUrl` (empty by default, meaning same-origin relative `/api/...` fetches). See [Static deployment (GitHub Pages)](#static-deployment-github-pages).
 
 - Brand: Northstar Supply. Hero, collection, "How it runs" pipeline, footer, toast, receipt dialog.
 - Product grid from `GET /api/products` with price, stock badge (`In stock`, `Only N left` for `available <= 15`, `Out of stock`), add-to-cart disabled only when out of stock.
@@ -128,7 +131,65 @@ Route labels use the Express route pattern (`/api/products`, `/api/checkout`, `/
 - Accessible labels, `role=alert` errors, `role=status` toast/collection status, skip link, focus-visible styles, reduced-motion support, responsive layout down to 320px.
 - Out-of-stock and over-stock quantities are intentionally allowed in the cart (up to 99) so the real 409 reservation failure can be exercised from the UI; the server remains the source of truth.
 
-## Tests (`test/`, Vitest, no DB/network)
+## Static deployment (GitHub Pages)
+
+The same `public/` files work in two modes:
+
+1. **Same-origin behind the gateway (default).** The gateway serves `public/` at `/`; `index.html` loads `styles.css`, `config.js`, and `app.js` via relative URLs, and the checked-in `config.js` sets `window.__NORTHSTAR_CONFIG__ = { apiBaseUrl: '' }`, so the storefront calls relative `/api/products` and `/api/checkout` on the gateway origin. No CORS is involved and no build step is needed.
+2. **Static GitHub Pages site.** The site is published under the repo subpath, e.g. `https://davidk4leido5.github.io/ecommerce-aws-gcp-azure/`. Because every asset reference is relative, `styles.css`, `config.js`, and `app.js` load from that subpath with no path rewriting. The Pages build must overwrite `public/config.js` so the storefront calls the public HTTPS gateway/API origin for `/api/...`.
+
+### How the Pages build generates `config.js`
+
+`public/config.js` is pure runtime data and must load before `app.js`. The checked-in file stays same-origin (`{ apiBaseUrl: '' }`) so gateway deployments work untouched; the Pages build writes a deployment-specific copy of `config.js` into the Pages artifact only.
+
+In this repo that build is owned by the lead: `scripts/build-pages.mjs` (invoked by `.github/workflows/frontend-pages.yml`) copies `apps/ecommerce-gateway/public/` to `_site/`, fails if `index.html` contains any root-relative `href="/..."` or `src="/..."`, and overwrites `_site/config.js` from the `API_BASE_URL` repository variable (the AWS Terraform output `cloudfront_api_url`, e.g. `https://d1234567890.cloudfront.net`). The generated file is plain JavaScript:
+
+```js
+// _site/config.js generated by scripts/build-pages.mjs
+window.__NORTHSTAR_CONFIG__ = {"apiBaseUrl":"https://d1234567890.cloudfront.net"};
+```
+
+Reproduce locally from the repo root:
+
+```bash
+API_BASE_URL=https://d1234567890.cloudfront.net node scripts/build-pages.mjs --out _site
+cat _site/config.js
+```
+
+- Set repository variable `API_BASE_URL` to the public HTTPS gateway origin (AWS `cloudfront_api_url` from `infra/aws/generated/aws-outputs.env`; use `https://` for a Pages site, since mixed content is blocked). `build-pages.mjs` trims trailing slashes; `app.js` also trims surrounding whitespace and trailing `/`, so `https://host/` and `https://host/base/` both work.
+- If `API_BASE_URL` is empty, `build-pages.mjs` warns and writes `{"apiBaseUrl":""}`; the Pages site would then call `/api/...` on the Pages host, which has no API. Set the variable before relying on the deployed Pages site.
+- The checked-in `public/config.js` stays `{ apiBaseUrl: '' }`; the Pages workflow overwrites only the `_site/config.js` artifact copy, so same-origin gateway hosting never needs a build step.
+- `app.js` accepts any valid JS assignment for `window.__NORTHSTAR_CONFIG__` (the workflow uses `JSON.stringify`, i.e. double quotes); only `apiBaseUrl` is read, and a missing or empty value falls back to same-origin.
+- `app.js` builds API calls with `apiUrl(path)`: `apiBaseUrl` + `/api/products` and `apiBaseUrl` + `/api/checkout` (empty base keeps relative `/api/...`). No other origins are hard-coded in the storefront.
+- The site is a single page with no client-side routing, so no `404.html` or SPA fallback is required; fragment links (`#collection`, `#how`, `#top`) stay on the same Pages URL.
+
+### CORS for the Pages origin
+
+When the storefront runs on GitHub Pages it calls the API cross-origin, so the gateway must allow the Pages origin:
+
+```bash
+CORS_ORIGINS=https://davidk4leido5.github.io
+```
+
+- The value is the exact browser origin: scheme + host + optional port, with **no** repository path. For `https://davidk4leido5.github.io/ecommerce-aws-gcp-azure/`, use `https://davidk4leido5.github.io`. The AWS Kustomize overlay sets this for the AWS environment; multiple origins can be comma-separated (`https://davidk4leido5.github.io,http://localhost:3000`).
+- On allow: `Access-Control-Allow-Origin` echoes the request origin, `Vary: Origin` is set, `Access-Control-Allow-Methods: GET,POST,OPTIONS`, `Access-Control-Allow-Headers: Content-Type,Accept`, and `Access-Control-Allow-Credentials` is never sent (the storefront keeps state in `localStorage`, not cookies). `Content-Type: application/json` makes the checkout `POST` a preflighted request; the gateway answers `OPTIONS /api/checkout` with `204` and the headers above. `GET /api/products` is a simple request and needs no preflight.
+- Unset/blank `CORS_ORIGINS` means no `enableCors` call at all: no CORS headers are emitted and cross-origin browser calls fail, while same-origin gateway hosting keeps working. Origins not in the list get no `Access-Control-Allow-Origin` header (the handler still runs for non-browser clients). Invalid entries (wildcards, paths, credentials, non-http(s) schemes, malformed URLs) fail startup with a `CORS_ORIGINS` error instead of silently misconfiguring CORS.
+- The Pages site and the API base both need HTTPS; a `http://` API base would be blocked as mixed content by the browser.
+
+Quick checks after deploy:
+
+```bash
+# allowed Pages origin (expect access-control-allow-origin: https://davidk4leido5.github.io)
+curl -sI -H 'Origin: https://davidk4leido5.github.io' https://<cloudfront-api>/api/products
+# checkout preflight (expect 204, allow-methods GET,POST,OPTIONS and allow-headers Content-Type,Accept)
+curl -si -X OPTIONS -H 'Origin: https://davidk4leido5.github.io' \
+  -H 'Access-Control-Request-Method: POST' -H 'Access-Control-Request-Headers: content-type,accept' \
+  https://<cloudfront-api>/api/checkout
+# unlisted origin (expect no access-control-allow-origin header)
+curl -sI -H 'Origin: https://evil.example' https://<cloudfront-api>/api/products
+```
+
+## Tests (`test/`, Vitest, no DB; one loopback CORS test)
 
 - `checkout.service.test.ts`: success saga + order + metrics, server-side pricing, aggregation, insufficient stock (no payment), FAILED_PRECONDITION mapping, decline + release, pending payment, payment transport error + release, release failure best-effort, declined-message fallback, confirm failure (no release), non-confirmed status, idempotent replay (paid + failed), idempotency race, product not found, validation, inventory transport/invalid-argument/not-found/no-reservation errors, DB failures, markFailed failure, markPaid failure, payment-reference fallback, metric counts.
 - `checkout.schema.test.ts`: validation, trimming/normalization, aggregation, limits, defaults, non-object bodies.
@@ -138,7 +199,9 @@ Route labels use the Express route pattern (`/api/products`, `/api/checkout`, `/
 - `catalog.service.test.ts`: stock merge, missing stock zero, empty catalog, inventory failure -> 502, DB error passthrough, lookup dedupe.
 - `metrics.test.ts`: metric names/labels/buckets, default metrics, registry isolation, route resolution, middleware timing.
 - `api-exception.filter.test.ts`: JSON error normalization, malformed checkout JSON + metric, status mapping, headers-sent guard.
-- `config.test.ts`: defaults, overrides, fail-fast `DATABASE_URL`, invalid `PORT`.
+- `config.test.ts`: defaults, overrides, CORS_ORIGINS parsing/fail-fast, fail-fast `DATABASE_URL`, invalid `PORT`.
+- `cors.test.ts`: CORS_ORIGINS parsing/normalization/rejection, options shape (GET/POST/OPTIONS, Content-Type/Accept, no credentials), and real Nest `enableCors` behavior on an ephemeral loopback server (allowed origin headers, checkout preflight, disallowed origin, same-origin requests, empty-origins no-CORS mode).
+- `storefront-pages.test.ts`: config.js default, relative asset references and script order in index.html, CSS with no root-relative URLs, and app.js API-base resolution in a DOM-less VM (empty/same-origin, generated Pages config, trailing-slash trimming, URL joining, and both fetch call sites using `apiUrl`).
 
 ## Known limitations
 
@@ -147,3 +210,4 @@ Route labels use the Express route pattern (`/api/products`, `/api/checkout`, `/
 - Single currency; no auth/admin/customer accounts; no receipt email (the receipt dialog states this).
 - The storefront does not cap cart quantities at current stock (only 99/item); over-ordering surfaces the server's 409 and then clamps the cart to refreshed availability.
 - `GET /api/orders/:id` is unauthenticated (order UUID is the capability); acceptable for the showcase, not for production.
+- GitHub Pages hosting requires a publicly reachable HTTPS API origin and the Pages origin in `CORS_ORIGINS`; a local-only gateway cannot be called from Pages. The checked-in `config.js` intentionally defaults to same-origin, so Pages only works after the workflow overwrites it.
