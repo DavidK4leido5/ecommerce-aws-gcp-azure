@@ -1,0 +1,129 @@
+# OPTIONAL Cluster Autoscaler for the CAPI workload cluster.
+# Installed on the MANAGER K3s cluster by infra/aws/scripts/install-cluster-autoscaler.sh
+# (apply on the management cluster context, not on the workload cluster).
+#
+# How it works:
+#   - Runs on the manager and uses its in-cluster ServiceAccount to read/patch CAPI
+#     MachineDeployments in namespace capi (--clusterapi-cloud-config-authoritative).
+#   - Uses the mounted workload kubeconfig Secret 'workload-kubeconfig' (created by the
+#     install script from infra/aws/generated/ecommerce-workload.kubeconfig) to watch
+#     Nodes/Pods in the workload cluster (--kubeconfig).
+#   - Discovers node groups from MachineDeployments that carry the annotations
+#     cluster.x-k8s.io/cluster-api-autoscaler-node-group-min-size / -max-size.
+#     Those annotations are already set in infra/aws/capi/templates/cluster.yaml.tpl:
+#       gateway-md 1-2, inventory-md 1-3, payments-md 1-1.
+#   - Image v1.35.3 matches the workload Kubernetes v1.35.x; the CAPI cloud provider is
+#     compiled into the official registry.k8s.io/autoscaling/cluster-autoscaler image.
+#   - Single replica, leader election disabled: no Lease RBAC needed.
+#   - Use a single build of CA per CAPI/CA release; remove this Deployment to opt out.
+#     HPA (infra/k8s/base/hpa.yaml) scales pods; CA scales MachineDeployments when pods
+#     stay Pending because the 3 worker nodes have no room.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cluster-autoscaler
+  labels:
+    app.kubernetes.io/part-of: ecommerce
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cluster-autoscaler
+  namespace: cluster-autoscaler
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cluster-autoscaler-management
+rules:
+  # Cluster API provider: discover MachineDeployments/Machines and scale MachineDeployments.
+  - apiGroups:
+      - cluster.x-k8s.io
+    resources:
+      - clusters
+      - machinedeployments
+      - machines
+      - machinesets
+      - machinepools
+    verbs:
+      - get
+      - list
+      - watch
+      - update
+      - patch
+  - apiGroups:
+      - cluster.x-k8s.io
+    resources:
+      - machinedeployments/scale
+      - machinesets/scale
+    verbs:
+      - get
+      - update
+      - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cluster-autoscaler-management
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-autoscaler-management
+subjects:
+  - kind: ServiceAccount
+    name: cluster-autoscaler
+    namespace: cluster-autoscaler
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cluster-autoscaler
+  namespace: cluster-autoscaler
+  labels:
+    app.kubernetes.io/name: cluster-autoscaler
+    app.kubernetes.io/part-of: ecommerce
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cluster-autoscaler
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cluster-autoscaler
+        app.kubernetes.io/part-of: ecommerce
+    spec:
+      serviceAccountName: cluster-autoscaler
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/master
+          effect: NoSchedule
+      containers:
+        - name: cluster-autoscaler
+          image: registry.k8s.io/autoscaling/cluster-autoscaler:v1.35.3
+          imagePullPolicy: IfNotPresent
+          command:
+            - /cluster-autoscaler
+          args:
+            - --cloud-provider=clusterapi
+            - --kubeconfig=/mnt/workload-kubeconfig
+            - --clusterapi-cloud-config-authoritative
+            - --node-group-auto-discovery=clusterapi:namespace=capi,clusterName=ecommerce-workload
+            - --leader-elect=false
+            - --v=2
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 300m
+              memory: 256Mi
+          volumeMounts:
+            - name: workload-kubeconfig
+              mountPath: /mnt
+              readOnly: true
+      volumes:
+        - name: workload-kubeconfig
+          secret:
+            secretName: workload-kubeconfig

@@ -1,0 +1,591 @@
+# Cluster API v1.15.0 + CAPA v2.13.1 self-managed workload cluster on the existing Terraform VPC.
+# Rendered by infra/aws/capi/render-cluster.sh (envsubst); do not apply this .tpl directly.
+# All workload-cluster CAPI objects live in namespace "capi" on the manager K3s cluster.
+# Control plane is reached through the manager EIP:6443 (HAProxy) using MANAGER_PUBLIC_DNS;
+# every workload node resolves that DNS name to MANAGER_PRIVATE_IP via /etc/hosts so
+# node<->manager traffic stays inside the VPC.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: capi
+  labels:
+    app.kubernetes.io/part-of: ecommerce
+---
+apiVersion: cluster.x-k8s.io/v1beta1
+kind: Cluster
+metadata:
+  name: ecommerce-workload
+  namespace: capi
+  labels:
+    ccm: external
+    app.kubernetes.io/part-of: ecommerce
+spec:
+  clusterNetwork:
+    pods:
+      cidrBlocks:
+        - 192.168.0.0/16
+    services:
+      cidrBlocks:
+        - 10.96.0.0/12
+  # Explicit endpoint: HAProxy on the manager (port 6443) forwards to the control-plane node.
+  controlPlaneEndpoint:
+    host: ${MANAGER_PUBLIC_DNS}
+    port: 6443
+  controlPlaneRef:
+    apiVersion: controlplane.cluster.x-k8s.io/v1beta1
+    kind: KubeadmControlPlane
+    name: ecommerce-workload-control-plane
+  infrastructureRef:
+    apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+    kind: AWSCluster
+    name: ecommerce-workload
+---
+# Existing VPC/subnets + Terraform workload SG. loadBalancerType=disabled tells CAPA not
+# to create an ELB/Network Load Balancer; the external endpoint above is used instead.
+# securityGroupOverrides redirects every CAPA security-group role to the single Terraform
+# WORKLOAD_SECURITY_GROUP_ID, so CAPA creates zero security groups and attaches that SG
+# to all control-plane and worker machines.
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+kind: AWSCluster
+metadata:
+  name: ecommerce-workload
+  namespace: capi
+  labels:
+    app.kubernetes.io/part-of: ecommerce
+spec:
+  region: ${AWS_REGION}
+  sshKeyName: ${SSH_KEY_NAME}
+  controlPlaneEndpoint:
+    host: ${MANAGER_PUBLIC_DNS}
+    port: 6443
+  controlPlaneLoadBalancer:
+    loadBalancerType: disabled
+  imageLookupFormat: "capa-ami-{{.BaseOS}}-?{{.K8sVersion}}-*"
+  imageLookupOrg: "819546954734"
+  imageLookupBaseOS: ubuntu-24.04
+  network:
+    vpc:
+      id: ${VPC_ID}
+    subnets:
+${PUBLIC_SUBNETS_YAML}
+    securityGroupOverrides:
+      apiserver-lb: ${WORKLOAD_SECURITY_GROUP_ID}
+      lb: ${WORKLOAD_SECURITY_GROUP_ID}
+      controlplane: ${WORKLOAD_SECURITY_GROUP_ID}
+      node: ${WORKLOAD_SECURITY_GROUP_ID}
+---
+# Single control plane (t4g.medium) managed by KCP.
+# apiServer.certSANs includes the EIP public DNS name and the EIP itself so TLS verifies
+# for both the DNS endpoint and direct-IP debugging. Kubelet uses the external AWS CCM
+# (cloud-provider=external), which is installed by the ClusterResourceSet below.
+apiVersion: controlplane.cluster.x-k8s.io/v1beta1
+kind: KubeadmControlPlane
+metadata:
+  name: ecommerce-workload-control-plane
+  namespace: capi
+  labels:
+    app.kubernetes.io/part-of: ecommerce
+spec:
+  replicas: 1
+  version: ${KUBERNETES_VERSION}
+  machineTemplate:
+    infrastructureRef:
+      apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+      kind: AWSMachineTemplate
+      name: ecommerce-workload-control-plane
+  kubeadmConfigSpec:
+    clusterConfiguration:
+      apiServer:
+        certSANs:
+          - ${MANAGER_PUBLIC_DNS}
+          - ${MANAGER_PUBLIC_IP}
+      controllerManager:
+        extraArgs:
+          cloud-provider: external
+      networking:
+        dnsDomain: cluster.local
+        podSubnet: 192.168.0.0/16
+        serviceSubnet: 10.96.0.0/12
+    initConfiguration:
+      nodeRegistration:
+        kubeletExtraArgs:
+          cloud-provider: external
+        name: '{{ ds.meta_data.local_hostname }}'
+    joinConfiguration:
+      nodeRegistration:
+        kubeletExtraArgs:
+          cloud-provider: external
+        name: '{{ ds.meta_data.local_hostname }}'
+    # Keep the manager EIP DNS name pointed at the manager private IP (in-VPC path).
+    preKubeadmCommands:
+      - "grep -q '${MANAGER_PUBLIC_DNS}' /etc/hosts || echo '${MANAGER_PRIVATE_IP} ${MANAGER_PUBLIC_DNS}' >> /etc/hosts"
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+kind: AWSMachineTemplate
+metadata:
+  name: ecommerce-workload-control-plane
+  namespace: capi
+  labels:
+    app.kubernetes.io/part-of: ecommerce
+spec:
+  template:
+    spec:
+      iamInstanceProfile: control-plane.cluster-api-provider-aws.sigs.k8s.io
+      instanceType: ${CONTROL_PLANE_MACHINE_TYPE}
+      # Subnets are public-only; CAPA needs an explicit true to pick a public subnet
+      # (its default without publicIP is to filter for private subnets).
+      publicIP: true
+      sshKeyName: ${SSH_KEY_NAME}
+      rootVolume:
+        size: 20
+        type: gp3
+---
+# ---------------------------------------------------------------------------
+# Worker MachineDeployments: gateway-md (1-2), inventory-md (1-3), payments-md (1-1)
+# Autoscaler annotations are harmless without Cluster Autoscaler; when
+# infra/aws/scripts/install-cluster-autoscaler.sh is run they bound node scaling.
+# ---------------------------------------------------------------------------
+apiVersion: cluster.x-k8s.io/v1beta1
+kind: MachineDeployment
+metadata:
+  name: gateway-md
+  namespace: capi
+  labels:
+    app.kubernetes.io/part-of: ecommerce
+    app.kubernetes.io/component: gateway
+  annotations:
+    cluster.x-k8s.io/cluster-api-autoscaler-node-group-min-size: "1"
+    cluster.x-k8s.io/cluster-api-autoscaler-node-group-max-size: "2"
+spec:
+  clusterName: ecommerce-workload
+  replicas: ${GATEWAY_MD_REPLICAS}
+  selector:
+    matchLabels:
+      cluster.x-k8s.io/cluster-name: ecommerce-workload
+      cluster.x-k8s.io/deployment-name: gateway-md
+  template:
+    metadata:
+      labels:
+        cluster.x-k8s.io/cluster-name: ecommerce-workload
+        cluster.x-k8s.io/deployment-name: gateway-md
+        app.kubernetes.io/part-of: ecommerce
+        app.kubernetes.io/component: gateway
+    spec:
+      clusterName: ecommerce-workload
+      version: ${KUBERNETES_VERSION}
+      bootstrap:
+        configRef:
+          apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+          kind: KubeadmConfigTemplate
+          name: gateway-md
+      infrastructureRef:
+        apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+        kind: AWSMachineTemplate
+        name: gateway-md
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+kind: AWSMachineTemplate
+metadata:
+  name: gateway-md
+  namespace: capi
+  labels:
+    app.kubernetes.io/part-of: ecommerce
+    app.kubernetes.io/component: gateway
+spec:
+  template:
+    spec:
+      iamInstanceProfile: nodes.cluster-api-provider-aws.sigs.k8s.io
+      instanceType: ${WORKER_MACHINE_TYPE}
+      publicIP: true
+      sshKeyName: ${SSH_KEY_NAME}
+      rootVolume:
+        size: 20
+        type: gp3
+---
+apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+kind: KubeadmConfigTemplate
+metadata:
+  name: gateway-md
+  namespace: capi
+  labels:
+    app.kubernetes.io/part-of: ecommerce
+    app.kubernetes.io/component: gateway
+spec:
+  template:
+    spec:
+      preKubeadmCommands:
+        - "grep -q '${MANAGER_PUBLIC_DNS}' /etc/hosts || echo '${MANAGER_PRIVATE_IP} ${MANAGER_PUBLIC_DNS}' >> /etc/hosts"
+      joinConfiguration:
+        nodeRegistration:
+          kubeletExtraArgs:
+            cloud-provider: external
+          name: '{{ ds.meta_data.local_hostname }}'
+---
+apiVersion: cluster.x-k8s.io/v1beta1
+kind: MachineDeployment
+metadata:
+  name: inventory-md
+  namespace: capi
+  labels:
+    app.kubernetes.io/part-of: ecommerce
+    app.kubernetes.io/component: inventory
+  annotations:
+    cluster.x-k8s.io/cluster-api-autoscaler-node-group-min-size: "1"
+    cluster.x-k8s.io/cluster-api-autoscaler-node-group-max-size: "3"
+spec:
+  clusterName: ecommerce-workload
+  replicas: ${INVENTORY_MD_REPLICAS}
+  selector:
+    matchLabels:
+      cluster.x-k8s.io/cluster-name: ecommerce-workload
+      cluster.x-k8s.io/deployment-name: inventory-md
+  template:
+    metadata:
+      labels:
+        cluster.x-k8s.io/cluster-name: ecommerce-workload
+        cluster.x-k8s.io/deployment-name: inventory-md
+        app.kubernetes.io/part-of: ecommerce
+        app.kubernetes.io/component: inventory
+    spec:
+      clusterName: ecommerce-workload
+      version: ${KUBERNETES_VERSION}
+      bootstrap:
+        configRef:
+          apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+          kind: KubeadmConfigTemplate
+          name: inventory-md
+      infrastructureRef:
+        apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+        kind: AWSMachineTemplate
+        name: inventory-md
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+kind: AWSMachineTemplate
+metadata:
+  name: inventory-md
+  namespace: capi
+  labels:
+    app.kubernetes.io/part-of: ecommerce
+    app.kubernetes.io/component: inventory
+spec:
+  template:
+    spec:
+      iamInstanceProfile: nodes.cluster-api-provider-aws.sigs.k8s.io
+      instanceType: ${WORKER_MACHINE_TYPE}
+      publicIP: true
+      sshKeyName: ${SSH_KEY_NAME}
+      rootVolume:
+        size: 20
+        type: gp3
+---
+apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+kind: KubeadmConfigTemplate
+metadata:
+  name: inventory-md
+  namespace: capi
+  labels:
+    app.kubernetes.io/part-of: ecommerce
+    app.kubernetes.io/component: inventory
+spec:
+  template:
+    spec:
+      preKubeadmCommands:
+        - "grep -q '${MANAGER_PUBLIC_DNS}' /etc/hosts || echo '${MANAGER_PRIVATE_IP} ${MANAGER_PUBLIC_DNS}' >> /etc/hosts"
+      joinConfiguration:
+        nodeRegistration:
+          kubeletExtraArgs:
+            cloud-provider: external
+          name: '{{ ds.meta_data.local_hostname }}'
+---
+apiVersion: cluster.x-k8s.io/v1beta1
+kind: MachineDeployment
+metadata:
+  name: payments-md
+  namespace: capi
+  labels:
+    app.kubernetes.io/part-of: ecommerce
+    app.kubernetes.io/component: payments
+  annotations:
+    cluster.x-k8s.io/cluster-api-autoscaler-node-group-min-size: "1"
+    cluster.x-k8s.io/cluster-api-autoscaler-node-group-max-size: "1"
+spec:
+  clusterName: ecommerce-workload
+  replicas: ${PAYMENTS_MD_REPLICAS}
+  selector:
+    matchLabels:
+      cluster.x-k8s.io/cluster-name: ecommerce-workload
+      cluster.x-k8s.io/deployment-name: payments-md
+  template:
+    metadata:
+      labels:
+        cluster.x-k8s.io/cluster-name: ecommerce-workload
+        cluster.x-k8s.io/deployment-name: payments-md
+        app.kubernetes.io/part-of: ecommerce
+        app.kubernetes.io/component: payments
+    spec:
+      clusterName: ecommerce-workload
+      version: ${KUBERNETES_VERSION}
+      bootstrap:
+        configRef:
+          apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+          kind: KubeadmConfigTemplate
+          name: payments-md
+      infrastructureRef:
+        apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+        kind: AWSMachineTemplate
+        name: payments-md
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+kind: AWSMachineTemplate
+metadata:
+  name: payments-md
+  namespace: capi
+  labels:
+    app.kubernetes.io/part-of: ecommerce
+    app.kubernetes.io/component: payments
+spec:
+  template:
+    spec:
+      iamInstanceProfile: nodes.cluster-api-provider-aws.sigs.k8s.io
+      instanceType: ${WORKER_MACHINE_TYPE}
+      publicIP: true
+      sshKeyName: ${SSH_KEY_NAME}
+      rootVolume:
+        size: 20
+        type: gp3
+---
+apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+kind: KubeadmConfigTemplate
+metadata:
+  name: payments-md
+  namespace: capi
+  labels:
+    app.kubernetes.io/part-of: ecommerce
+    app.kubernetes.io/component: payments
+spec:
+  template:
+    spec:
+      preKubeadmCommands:
+        - "grep -q '${MANAGER_PUBLIC_DNS}' /etc/hosts || echo '${MANAGER_PRIVATE_IP} ${MANAGER_PUBLIC_DNS}' >> /etc/hosts"
+      joinConfiguration:
+        nodeRegistration:
+          kubeletExtraArgs:
+            cloud-provider: external
+          name: '{{ ds.meta_data.local_hostname }}'
+---
+# ---------------------------------------------------------------------------
+# External AWS Cloud Controller Manager (CCM) delivered via ClusterResourceSet.
+# This is REQUIRED: kubelets run with cloud-provider=external, so until the CCM
+# sets Node.spec.providerID and clears node.cloudprovider.kubernetes.io/uninitialized,
+# CAPI cannot match Nodes to Machines and KCP never reports the control plane ready.
+# The CRS applies this ConfigMap once (strategy ApplyOnce) after the workload
+# kubeconfig exists. DaemonSet runs on control-plane nodes using the
+# control-plane.cluster-api-provider-aws.sigs.k8s.io instance profile.
+# Image: kubernetes/cloud-provider-aws v1.35.3 (matches workload K8s 1.35).
+# ---------------------------------------------------------------------------
+apiVersion: addons.cluster.x-k8s.io/v1beta1
+kind: ClusterResourceSet
+metadata:
+  name: crs-ccm
+  namespace: capi
+spec:
+  clusterSelector:
+    matchLabels:
+      ccm: external
+  resources:
+    - kind: ConfigMap
+      name: cloud-controller-manager-addon
+  strategy: ApplyOnce
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cloud-controller-manager-addon
+  namespace: capi
+  labels:
+    app.kubernetes.io/part-of: ecommerce
+data:
+  aws-ccm-external.yaml: |
+    ---
+    apiVersion: apps/v1
+    kind: DaemonSet
+    metadata:
+      name: aws-cloud-controller-manager
+      namespace: kube-system
+      labels:
+        k8s-app: aws-cloud-controller-manager
+    spec:
+      selector:
+        matchLabels:
+          k8s-app: aws-cloud-controller-manager
+      updateStrategy:
+        type: RollingUpdate
+      template:
+        metadata:
+          labels:
+            k8s-app: aws-cloud-controller-manager
+        spec:
+          nodeSelector:
+            node-role.kubernetes.io/control-plane: ""
+          tolerations:
+            - key: node.cloudprovider.kubernetes.io/uninitialized
+              value: "true"
+              effect: NoSchedule
+            - key: node-role.kubernetes.io/control-plane
+              effect: NoSchedule
+          affinity:
+            nodeAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                nodeSelectorTerms:
+                  - matchExpressions:
+                      - key: node-role.kubernetes.io/control-plane
+                        operator: Exists
+          serviceAccountName: cloud-controller-manager
+          containers:
+            - name: aws-cloud-controller-manager
+              image: registry.k8s.io/provider-aws/cloud-controller-manager:v1.35.3
+              imagePullPolicy: IfNotPresent
+              args:
+                - --v=2
+                - --cloud-provider=aws
+                - --use-service-account-credentials=true
+                - --configure-cloud-routes=false
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: 300m
+                  memory: 256Mi
+          hostNetwork: true
+    ---
+    apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: cloud-controller-manager
+      namespace: kube-system
+    ---
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata:
+      name: cloud-controller-manager:apiserver-authentication-reader
+      namespace: kube-system
+    roleRef:
+      apiGroup: rbac.authorization.k8s.io
+      kind: Role
+      name: extension-apiserver-authentication-reader
+    subjects:
+      - apiGroup: ""
+        kind: ServiceAccount
+        name: cloud-controller-manager
+        namespace: kube-system
+    ---
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRole
+    metadata:
+      name: system:cloud-controller-manager
+    rules:
+      - apiGroups:
+          - ""
+        resources:
+          - events
+        verbs:
+          - create
+          - patch
+          - update
+      - apiGroups:
+          - ""
+        resources:
+          - nodes
+        verbs:
+          - "*"
+      - apiGroups:
+          - ""
+        resources:
+          - nodes/status
+        verbs:
+          - patch
+      - apiGroups:
+          - ""
+        resources:
+          - services
+        verbs:
+          - list
+          - patch
+          - update
+          - watch
+      - apiGroups:
+          - ""
+        resources:
+          - services/status
+        verbs:
+          - list
+          - patch
+          - update
+          - watch
+      - apiGroups:
+          - ""
+        resources:
+          - serviceaccounts
+        verbs:
+          - create
+          - get
+          - list
+          - watch
+      - apiGroups:
+          - ""
+        resources:
+          - persistentvolumes
+        verbs:
+          - get
+          - list
+          - update
+          - watch
+      - apiGroups:
+          - ""
+        resources:
+          - configmaps
+        verbs:
+          - list
+          - watch
+      - apiGroups:
+          - ""
+        resources:
+          - endpoints
+        verbs:
+          - create
+          - get
+          - list
+          - watch
+          - update
+      - apiGroups:
+          - coordination.k8s.io
+        resources:
+          - leases
+        verbs:
+          - create
+          - get
+          - list
+          - watch
+          - update
+      - apiGroups:
+          - ""
+        resources:
+          - serviceaccounts/token
+        verbs:
+          - create
+    ---
+    kind: ClusterRoleBinding
+    apiVersion: rbac.authorization.k8s.io/v1
+    metadata:
+      name: system:cloud-controller-manager
+    roleRef:
+      apiGroup: rbac.authorization.k8s.io
+      kind: ClusterRole
+      name: system:cloud-controller-manager
+    subjects:
+      - apiGroup: ""
+        kind: ServiceAccount
+        name: cloud-controller-manager
+        namespace: kube-system

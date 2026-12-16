@@ -1,10 +1,8 @@
 # ecommerce-aws-gcp-azure
 
-A local-first self-hosted ecommerce microservices showcase. The demo storefront brand is **Northstar Supply**.
+A self-hosted ecommerce microservices showcase. The demo storefront brand is **Northstar Supply**. The repository targets both local Docker Desktop Kubernetes and AWS, with a GitHub Pages storefront, a self-hosted EC2/K3s + CAPI/CAPA workload cluster, and Amazon RDS PostgreSQL.
 
-Three NestJS microservices talk over gRPC, run on Docker Desktop Kubernetes behind Gateway API + NGINX Gateway Fabric, store data in Postgres (one database per service), autoscale pods with HPA, and expose a Prometheus/Grafana dashboard built for a load-testing demo.
-
-This repo is currently the local phase. The self-hosted AWS/Terraform/CAPI deployment is the final phase and is not implemented yet; the intended design is outlined at the bottom.
+Three NestJS microservices talk over gRPC, run behind Gateway API + NGINX Gateway Fabric, store data in Postgres (one database per service), autoscale pods with HPA, and expose a Prometheus/Grafana dashboard built for a load-testing demo. The local phase is live-verified; the AWS phase is implemented as Terraform, CAPI/CAPA manifests, bootstrap scripts, and GitHub Actions, and is run step by step by you via [docs/aws-deployment.md](docs/aws-deployment.md).
 
 ## Stack
 
@@ -18,6 +16,8 @@ This repo is currently the local phase. The self-hosted AWS/Terraform/CAPI deplo
 | Observability | kube-prometheus-stack (Prometheus + Grafana), provisioned dashboard, PodMonitor |
 | Load test | k6 |
 | Package manager | pnpm workspace (apps + packages) |
+| AWS target | GitHub Pages storefront, CloudFront HTTPS API, EC2/K3s manager + CAPI/CAPA kubeadm workload cluster, RDS PostgreSQL |
+| Delivery | GitHub Actions (CI, GHCR images, GitHub Pages) |
 
 ## Architecture
 
@@ -43,6 +43,16 @@ gateway (http :3000) ----------------> gateway_db
 | contracts | `packages/contracts` | proto + TS types + demo catalog | Shared gRPC contracts and seed catalog |
 
 Checkout saga: create order -> reserve stock -> create payment -> confirm stock (paid) or release stock / fail order.
+
+## AWS deployment
+
+The AWS path is implemented in this repo and run with CLI + Terraform, not the console. Start with the step-by-step [AWS deployment guide](docs/aws-deployment.md); the component details live in [infra/aws/terraform/README.md](infra/aws/terraform/README.md), [infra/aws/capi/README.md](infra/aws/capi/README.md), and [infra/aws/addons/README.md](infra/aws/addons/README.md).
+
+- **Storefront:** GitHub Pages at `https://davidk4leido5.github.io/ecommerce-aws-gcp-azure/`, deployed by `.github/workflows/frontend-pages.yml`. The API base is configured with the `API_BASE_URL` repository variable once the AWS API is up.
+- **Images:** `.github/workflows/images.yml` builds and pushes `ghcr.io/davidk4leido5/ecommerce-{gateway,inventory,payments}:latest` to GHCR.
+- **Infrastructure:** `infra/aws/terraform` creates the VPC, manager EC2/K3s, RDS PostgreSQL, CloudFront HTTPS API, IAM, and optional AWS Budget. `infra/aws/capi` + `infra/aws/scripts` create the CAPI/CAPA workload cluster, add-ons, RDS databases/users, and deploy the app. `infra/k8s/overlays/aws` is the AWS Kustomize overlay.
+- **Cost:** roughly USD 155-160/month on demand in `ap-southeast-1` for the full stack. Tear it down when idle; the guide covers teardown.
+- **Validation:** the AWS assets are statically validated (Terraform `fmt`/`validate`/mocked `test`, cloud-init and HAProxy container tests, kubeconform, Kustomize, ShellCheck, bash syntax) but have not been provisioned by the repo maintainers. You run them in your own AWS account and can iterate on any live-only issues.
 
 ## Prerequisites
 
@@ -120,7 +130,7 @@ Unit tests (224 total, no database or network needed):
 - `@ecommerce/payments`: 40
 - `@ecommerce/gateway`: 145
 
-Live verification of the deployed local stack is documented in [docs/qa-report.md](docs/qa-report.md). Repeatable QA scripts live in `infra/qa/` (see `infra/qa/README.md`):
+GitHub Actions runs CI on pushes, publishes GHCR images from `main`, and deploys the storefront to GitHub Pages. Live verification of the local stack is documented in [docs/qa-report.md](docs/qa-report.md). Repeatable QA scripts live in `infra/qa/` (see `infra/qa/README.md`):
 
 ```powershell
 # with the 8080 gateway port-forward running:
@@ -152,6 +162,8 @@ The PodMonitor lives in namespace `monitoring` so `pnpm local:down` does not rem
 ## Repository layout
 
 ```text
+.github/
+  workflows/                 CI, GHCR image publishing, GitHub Pages deployment
 apps/
   ecommerce-gateway/     HTTP API + storefront (public/) + checkout saga + tests
   ecommerce-inventory/   gRPC inventory service + Postgres schema/migrations + tests
@@ -162,12 +174,20 @@ infra/
   docker/Dockerfile.service   shared multi-stage image builder
   k8s/base/                   app deployments, services, HPAs, Gateway/HTTPRoute, migration Jobs
   k8s/overlays/local/         local Postgres, secrets, migration init-wait patch
+  k8s/overlays/aws/           AWS overlay: GHCR images, CORS for Pages, RDS secrets, no Postgres
   scripts/                    local lifecycle scripts (PowerShell 5.1)
   observability/              kube-prometheus-stack values, PodMonitor, dashboard JSON, install script
   load/                       k6 load script and run wrapper
   qa/                         repeatable API E2E and load/HPA verification scripts
+  aws/terraform/              AWS VPC, manager EC2/K3s, RDS, CloudFront, IAM, budget, HAProxy sync
+  aws/capi/                   CAPI/CAPA workload cluster templates, add-ons, version notes
+  aws/scripts/                CAPI bootstrap, RDS init, and app deployment scripts (run on the manager)
+  aws/addons/                 NGF/metrics-server values and optional Cluster Autoscaler
+scripts/
+  build-pages.mjs            GitHub Pages artifact builder (copies storefront, writes config.js)
 docs/
-  qa-report.md                independent verification report
+  aws-deployment.md           AWS step-by-step runbook
+  qa-report.md                local independent verification report
 ```
 
 ## Service endpoints
@@ -189,29 +209,14 @@ Checkout responses: `201` paid order, `200` idempotent replay, `400` validation/
 
 - Payments default to the deterministic `mock` provider so the demo and load tests need no external keys. A Stripe test-mode adapter (`PAYMENTS_PROVIDER=stripe`, `STRIPE_SECRET_KEY`) is implemented but not live-tested in this phase.
 - No auth/login, single currency (USD), no refunds, and no email receipts. If stock confirmation fails after a successful payment, the order is marked failed and the failure is logged (no automatic refund in v1).
-- Local Kubernetes is a single Docker Desktop node. HPA pod autoscaling is real and tested here. CAPI/CAPA node autoscaling (creating new EC2 VPSes from Kubernetes) is AWS-only and belongs to the final phase.
+- Local Kubernetes is a single Docker Desktop node. HPA pod autoscaling is real and tested here. AWS adds a self-hosted CAPI/CAPA workload cluster, RDS PostgreSQL, and an optional Cluster Autoscaler; see [docs/aws-deployment.md](docs/aws-deployment.md).
 - NGF uses an `UpstreamSettingsPolicy` for the gateway Service (`maxFails: 0` passive health check plus upstream keepalive), and the gateway Node HTTP server timeouts are aligned with it. This prevents a transient upstream reset from marking every gateway endpoint unavailable under load; see `infra/k8s/base/upstream-settings-policy.yaml` and the load notes in [docs/qa-report.md](docs/qa-report.md).
 - The Grafana gateway 5xx panel reflects errors emitted by the gateway itself. Edge-level 502s generated by NGF when no upstream is reachable are visible in NGF logs and k6 client metrics, not in gateway `/metrics`.
 - The Prometheus/Grafana stack is trimmed for Docker Desktop (12h retention, emptyDir, Alertmanager disabled, local admin/admin credentials). It is a demo setup, not production monitoring.
-- Local Postgres runs in-cluster with a 1 GiB PVC and demo credentials; AWS phase will use RDS PostgreSQL with per-service databases.
+- Local Postgres runs in-cluster with a 1 GiB PVC and demo credentials; the AWS overlay uses Amazon RDS PostgreSQL with per-service databases and Secrets Manager-managed master credentials.
 - `demo` data (orders placed during QA/demo runs) persists in local Postgres until the namespace/PVC is removed (`pnpm local:down` deletes the namespace, including its PVC).
 
-## AWS phase (next, not implemented yet)
+## Cloud roadmap
 
-Planned self-hosted target, built only after the local stack is accepted:
-
-```text
-Terraform: VPC, public subnets for nodes, private subnets for RDS, security groups, IAM,
-           manager EC2 t4g.medium + Elastic IP, RDS PostgreSQL db.t4g.micro, budgets
-
-Manager EC2 (K3s): CAPI + CAPA, HAProxy on the Elastic IP (workload API + ingress)
-Workload EC2 cluster created by CAPI:
-  1 control-plane EC2 (kubeadm), t4g.medium
-  gateway-md   (t4g.small, min 1, max 2)  -> gateway VPS pool
-  inventory-md (t4g.small, min 1, max 3)  -> inventory VPS pool
-  payments-md  (t4g.small, min 1, max 1)  -> payments VPS pool
-  Cluster Autoscaler with CAPI provider scales MachineDeployment replicas on Pending pods
-RDS: one PostgreSQL instance, databases gateway_db, inventory_db, payments_db
-```
-
-The service images, Kustomize base, HPA settings, Gateway API resources, Prometheus/Grafana stack, and k6 script are structured to be reused in the AWS phase.
+- **AWS (implemented):** Terraform baseline, self-hosted manager K3s + CAPI/CAPA workload cluster, RDS PostgreSQL, CloudFront HTTPS API, GitHub Pages storefront, and GHCR images. Start with [docs/aws-deployment.md](docs/aws-deployment.md).
+- **GCP and Azure:** planned next; the repo name reflects the multi-cloud goal. The service images, Kustomize base, Gateway API resources, HPA settings, Prometheus/Grafana stack, and storefront workflow are designed to be reused.

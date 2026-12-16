@@ -1,0 +1,9 @@
+# /etc/rancher/k3s/config.yaml - K3s manager (CAPI management cluster).
+# HAProxy on this host owns :6443 (workload control-plane endpoint) and :80
+# (workload NodePort 30080), so the manager K3s API server listens on 6444 and
+# Traefik is disabled.
+write-kubeconfig-mode: "0644"
+https-listen-port: 6444
+disable:
+  - traefik
+node-name: ${hostname}

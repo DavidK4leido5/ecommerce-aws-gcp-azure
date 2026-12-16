@@ -1,0 +1,380 @@
+# AWS workload cluster: CAPI/CAPA, add-ons, RDS and app deployment
+
+Self-managed Kubernetes on AWS for the ecommerce showcase. Terraform (owned by
+aws-infra-dev under `infra/aws/terraform`) creates the VPC, public subnets, manager EC2
+(K3s + HAProxy), security groups, RDS PostgreSQL and CloudFront; this directory and
+`infra/aws/scripts` turn that infrastructure into a CAPI-managed workload cluster and
+deploy the ecommerce apps onto it.
+
+All commands below are run **on the manager EC2 instance** as the `ubuntu` user from a
+clone of this repository, except Terraform itself (run locally) and the GitHub Pages
+workflow. The AWS CLI on the manager uses the instance profile; no access keys are
+needed.
+
+## Architecture
+
+```
+GitHub Actions (images.yml) --push--> GHCR ghcr.io/davidk4leido5/ecommerce-{gateway,inventory,payments}:latest
+GitHub Actions (pages) ------------> GitHub Pages storefront (origin GITHUB_PAGES_ORIGIN)
+
+Browser -> CloudFront (HTTPS, default domain CLOUDFRONT_API_URL)
+             |
+             v  HTTP origin = MANAGER_PUBLIC_DNS:80
+Manager EC2 (K3s v1.36.8+k3s1, arm64, Elastic IP) ------------------------------
+  - HAProxy :80   -> every workload node :30080 (NGF NodePort, externalTrafficPolicy Cluster)
+  - HAProxy :6443 -> workload control-plane node :6443 (TLS passthrough)
+  - K3s API on 127.0.0.1:6444
+  - CAPI v1.15.0 + CAPA v2.13.1 controllers (namespaces capi-system, capa-system, ...)
+  - CAPI objects in namespace "capi": Cluster/AWSCluster/KCP/MachineDeployments
+  - Optional Cluster Autoscaler (namespace cluster-autoscaler)
+             |                                 ^
+             | EC2 RunInstances / ELB-free    | kubectl + clusterctl (workload kubeconfig)
+             v                                 |
+Workload cluster "ecommerce-workload" (K8s v1.35.7, kubeadm on CAPA Ubuntu 24.04 AMIs)
+  - 1 control plane  t4g.medium  ("ecommerce-workload-control-plane")
+  - gateway-md   t4g.small  min 1 max 2
+  - inventory-md t4g.small  min 1 max 3
+  - payments-md  t4g.small  min 1 max 1
+  - add-ons: Calico v3.33.1 CNI, AWS CCM v1.35.3 (CRS), Gateway API v1.7.0,
+             NGF 2.9.2 (NodePort 30080), metrics-server chart 3.14.0, optional Cluster Autoscaler v1.35.3
+  - namespace ecommerce: gateway/inventory/payments Deployments + HPAs + migration Jobs + Gateway/HTTPRoute
+             |
+             v  sslmode=require (5432, from workload SG)
+Amazon RDS PostgreSQL (private subnets, Terraform-managed)
+```
+
+Manager and workload nodes live in the same Terraform VPC, so all node <-> manager
+traffic stays in the VPC. `controlPlaneEndpoint.host` is `MANAGER_PUBLIC_DNS`
+(the EIP public DNS name). The manager maps that name to `MANAGER_PRIVATE_IP` in
+`/etc/hosts` (and routes the EIP to loopback), and every workload node gets the same
+`/etc/hosts` entry in its `preKubeadmCommands`. The DNS name is also a certSAN of the
+API server, so TLS works for the endpoint from nodes, manager and laptops.
+
+## Pinned versions and why
+
+| Component | Version | Rationale / source |
+| --- | --- | --- |
+| Cluster API (core + kubeadm bootstrap/control-plane) | **v1.15.0** | Latest stable (2026-12-08). Supports management K8s v1.34.x-v1.37.x and workload K8s v1.32.x-v1.37.x. Core contract v1beta2; clusterctl's compatibility set still includes v1beta1 for providers. v1beta1 APIs remain served (removed in v1.16). |
+| Cluster API Provider AWS (CAPA) | **v2.13.1** | Latest stable (2026-09-30); metadata declares the v1beta1 contract (built against CAPI v1.13.4); CAPI v1.15.0 clusterctl accepts v1beta1 providers and CAPI v1.15 still serves v1beta1 core/bootstrap/control-plane APIs. CAPA CRDs serve infrastructure.cluster.x-k8s.io/v1beta2. |
+| Manager K3s | **v1.36.8+k3s1** | Terraform/cloud-init pin. K8s v1.36 is inside CAPI v1.15.0's management range v1.34-v1.37 (do not let cloud-init drift to v1.38+). |
+| Workload Kubernetes | **v1.35.7** | Inside CAPI v1.15.0 workload range v1.32-v1.37, available on pkgs.k8s.io (`v1.35`), and in CAPA v2.13.1's AMI inventory (1.34.0-1.34.10, 1.35.0-1.35.7, 1.36.0-1.36.3). Override with `KUBERNETES_VERSION=...` for `render-cluster.sh`; `preflight.sh` checks AMI availability first. |
+| Node OS / AMI | CAPA prebuilt **Ubuntu 24.04** arm64 | CAPA default lookup: `capa-ami-ubuntu-24.04-v1.35.7-*`, owner `819546954734` (CNCF image-builder account). AMIs already include containerd/kubeadm/kubelet; no bootstrap package install is needed. |
+| CNI | **Calico v3.33.1** | Calico v3.33 is tested against K8s 1.35/1.36/1.37; default pod CIDR 192.168.0.0/16 matches `Cluster.spec.clusterNetwork`; no VPC CIDR overlap (VPC 10.30.0.0/16, services 10.96.0.0/12). |
+| AWS Cloud Controller Manager | **v1.35.3** | External CCM required for `cloud-provider: external` kubelets (see below); image tag matches workload K8s 1.35. Applied once by `ClusterResourceSet` `crs-ccm`. |
+| Gateway API CRDs | **v1.7.0** | Same version exercised locally by `infra/scripts/install-addons.ps1`; required by NGF 2.9.2. |
+| NGINX Gateway Fabric | chart **2.9.2** | Same version as the local stack. Data-plane Service forced to NodePort 30080 with `externalTrafficPolicy: Cluster`. |
+| metrics-server | chart **3.14.0** | Same version as local; `--kubelet-insecure-tls` because kubeadm kubelet serving certs are self-signed (HPA needs metrics). |
+| Cluster Autoscaler (optional) | **v1.35.3** | Matches workload K8s 1.35; CAPI cloud provider is built into the official image. Opt-in via `install-addons.sh --with-cluster-autoscaler`. |
+
+## Why AWS CCM / providerID is required
+
+The CAPA template and our manifests run kubelets with `cloud-provider: external` (the
+in-tree cloud provider was removed in Kubernetes 1.33). With an external cloud provider,
+kubelet does **not** set `Node.spec.providerID` and adds the
+`node.cloudprovider.kubernetes.io/uninitialized=true:NoSchedule` taint. CAPI's Machine
+controller matches a workload Node to a Machine by comparing
+`Node.spec.providerID` with `Machine.spec.providerID` (which CAPA sets to
+`aws:///<az>/<instance-id>`). Without the AWS CCM:
+
+* no Node ever matches its Machine, so Machines never become `Running`;
+* KubeadmControlPlane never considers the control plane ready and cannot roll out;
+* the uninitialized taint stays on every node, blocking regular pods.
+
+We therefore install the AWS CCM as a DaemonSet on control-plane nodes through a
+`ClusterResourceSet` (`crs-ccm`, selected by the `ccm: external` label on the Cluster),
+following the official CAPA v2.13.1 template. The CCM uses the
+`control-plane.cluster-api-provider-aws.sigs.k8s.io` instance profile created by
+`clusterawsadm bootstrap`; kubelets use the `nodes.cluster-api-provider-aws.sigs.k8s.io`
+profile. The CCM image is `registry.k8s.io/provider-aws/cloud-controller-manager:v1.35.3`.
+
+## AWS resources, IAM and security groups
+
+Terraform (aws-infra-dev) owns: VPC 10.30.0.0/16, public subnets 10.30.0.0/24 + 10.30.1.0/24
+(2 AZs, public IPs, no NAT), private DB subnets, manager EC2 + EIP, SSH key pair, RDS
+PostgreSQL (private), CloudFront distribution, and the security groups.
+
+Required Terraform outputs (in `infra/aws/generated/aws-outputs.env`):
+`AWS_REGION`, `CLUSTER_NAME` (must be `ecommerce-workload`), `VPC_ID`,
+`PUBLIC_SUBNET_IDS` (comma-separated), `SSH_KEY_NAME`, `MANAGER_PUBLIC_IP`,
+`MANAGER_PUBLIC_DNS`, `MANAGER_PRIVATE_IP`, `WORKLOAD_SECURITY_GROUP_ID`,
+`RDS_ENDPOINT`, `RDS_PORT`, `RDS_MASTER_SECRET_ARN`, `RDS_MASTER_USERNAME` (fallback),
+`GITHUB_PAGES_ORIGIN`, `CLOUDFRONT_API_URL`. The output file and everything under
+`infra/aws/generated/` are gitignored.
+
+API contract with Terraform (already implemented by aws-infra-dev, verify before running):
+
+* **Manager IAM**: instance profile with AdministratorAccess + SSM core; IMDS
+  `http_tokens=required`, `http_put_response_hop_limit=2`. clusterawsadm bootstrap,
+  CAPA controllers and `init-rds.sh` (Secrets Manager read) all use ambient IMDS
+  credentials. CAPA's auto-created `AWSClusterControllerIdentity` (`default`,
+  all namespaces) uses the controller's ambient credentials, so no `identityRef` is
+  needed.
+* **Workload SG**: all traffic from self + from VPC CIDR, SSH from admin CIDR, egress all.
+  CAPA is told to create **zero** security groups: `AWSCluster.spec.network.securityGroupOverrides`
+  maps all four CAPA roles (`apiserver-lb`, `lb`, `controlplane`, `node`) to
+  `WORKLOAD_SECURITY_GROUP_ID`. CAPA then skips its own SG creation/rule reconciliation
+  and attaches that SG to every control-plane and worker instance. Because it is
+  listed as an *override*, CAPA does not manage its rules; Terraform owns them.
+* **Manager SG**: allows 6443 and 80 from the VPC, so nodes and HAProxy can reach the
+  manager; the manager reaches nodes on 6443/30080 via the workload SG's VPC-CIDR rule.
+* **RDS SG**: allows 5432 from the manager SG (init-rds.sh) and the workload SG (pods).
+  RDS must be in the same VPC; the user's existing default-VPC `database-1`
+  (172.31.19.109) is **not** reachable from this VPC without peering or moving the
+  workload into the default VPC. This runbook assumes the Terraform-managed RDS.
+* **Node IAM**: `clusterawsadm bootstrap iam create-cloudformation-stack` creates roles,
+  instance profiles and policies named `*.cluster-api-provider-aws.sigs.k8s.io`:
+  `controllers`, `control-plane` (AWS CCM control-plane policy), `nodes` (AWS CCM node
+  policy + CNI). The CAPA manifests reference `control-plane...` for the control plane
+  and `nodes...` for workers.
+* **SSH key**: `SSH_KEY_NAME` must be an existing EC2 key pair in `AWS_REGION`.
+  Terraform defaults to reusing a console-created key pair (`create_key_pair=false`);
+  set `create_key_pair=true` + `ssh_public_key_path` to have Terraform create one. The
+  same name is attached to the manager and to the CAPI control-plane/worker instances
+  (for break-glass SSH; the runbook itself does not require SSH to workload nodes).
+* **Public-only subnets**: all four `AWSMachineTemplate`s set `publicIP: true`.
+  CAPA's subnet chooser defaults to `FilterPrivate()` when `publicIP` is unset, which
+  would fail with "no subnets available" on a public-only VPC; setting `publicIP: true`
+  also explicitly requests a public IP on launch (matching `map_public_ip_on_launch=true`).
+* **No AWS load balancer** is created: `AWSCluster.spec.controlPlaneLoadBalancer.loadBalancerType=disabled`
+  plus an explicit `controlPlaneEndpoint` makes CAPA wait for the external endpoint
+  (manager EIP:6443) instead of provisioning an NLB/ELB. This avoids extra cost and the
+  need to expose a public LB.
+* **HAProxy sync** (cloud-init, owned by aws-infra-dev): systemd timer
+  `haproxy-sync.timer` every 10s runs `haproxy-sync.sh` with
+  `KUBECONFIG=/etc/rancher/k3s/k3s.yaml`, reads
+  `kubectl get machines -n capi -l cluster.x-k8s.io/cluster-name=ecommerce-workload`,
+  routes `:6443` to control-plane Machines' InternalIP:6443 (TLS passthrough) and
+  `:80` to all workload Machines' InternalIP:30080. Run
+  `sudo systemctl start haproxy-sync.service` once after the cluster is up if needed.
+* **CloudFront**: origin is `MANAGER_PUBLIC_DNS` over HTTP port 80. CloudFront
+  terminates HTTPS on its default domain; NGF has no TLS listener.
+
+## Run order
+
+Everything after Terraform apply runs on the manager. `infra/aws/scripts/lib.sh` resolves
+the repo root and loads `infra/aws/generated/aws-outputs.env`; scripts can be invoked as
+`bash <script>` (recommended; the executable bit may not survive Windows checkouts).
+
+```bash
+# On the manager: clone the repo (or pull latest) and export nothing else.
+cd ~/ecommerce-aws-gcp-azure
+
+# 0. Preflight: outputs, tools, K3s version, HAProxy, VPC/SG, CAPA AMI, RDS TCP.
+bash infra/aws/capi/preflight.sh
+
+# 1. Install pinned clusterctl v1.15.0 + clusterawsadm v2.13.1, bootstrap IAM,
+#    initialize CAPI/CAPA on the manager K3s cluster, create namespace capi.
+bash infra/aws/scripts/install-capi-tools.sh
+
+# 2. Render (+ validate) and apply the CAPI/CAPA workload manifests, then wait for
+#    the control plane and write the workload kubeconfig.
+bash infra/aws/capi/render-cluster.sh        # optional if step 2 auto-renders
+bash infra/aws/scripts/apply-cluster.sh
+
+# 3. Install workload add-ons: Calico, wait for CCM + Ready nodes, Gateway API CRDs,
+#    NGF 2.9.2 (NodePort 30080), metrics-server. Optional: --with-cluster-autoscaler.
+bash infra/aws/scripts/install-addons.sh
+
+# 4. Create RDS databases/users and the ecommerce DB Secrets on the workload cluster.
+bash infra/aws/scripts/init-rds.sh
+
+# 5. Apply the AWS overlay, rerun migration Jobs, wait, verify pods/HPAs/Gateway/NodePort.
+bash infra/aws/scripts/deploy-app.sh
+```
+
+Optional step: `bash infra/aws/scripts/install-cluster-autoscaler.sh` (or pass
+`--with-cluster-autoscaler` to step 3). Requires the workload kubeconfig from step 2.
+
+### What each step does and what to expect
+
+0. **preflight.sh** - read-only checks; safe to run before or after step 1: base tools
+   present; manager K3s v1.34-v1.37; AWS caller identity; `/etc/hosts` mapping;
+   HAProxy + timer active; VPC/subnets/SG exist; a CAPA Ubuntu 24.04 AMI exists for
+   `KUBERNETES_VERSION` in `AWS_REGION`; TCP 5432 to RDS reachable from the manager.
+   CAPI/CAPA controllers, instance profiles and tools that only exist after step 1 are
+   reported as INFO, not failures. If the AMI check fails it prints recent available
+   versions; re-render with `KUBERNETES_VERSION=v1.35.x bash infra/aws/capi/render-cluster.sh`
+   and retry.
+1. **install-capi-tools.sh** - downloads ~35 MB `clusterctl` and ~84 MB `clusterawsadm`
+   from GitHub release assets (pin via `CAPI_VERSION`/`CAPA_VERSION` to change), runs
+   `clusterawsadm bootstrap iam create-cloudformation-stack --region $AWS_REGION`
+   (CloudFormation stack `cluster-api-provider-aws-sigs-k8s-io`, a few minutes), then
+   `clusterctl init --core cluster-api:v1.15.0 --bootstrap kubeadm:v1.15.0 --control-plane kubeadm:v1.15.0 --infrastructure aws:v2.13.1`
+   (installs cert-manager v1.21.x if absent) and waits for the four controller
+   Deployments. Re-running is safe: matching tool versions are skipped, the CFN stack is
+   updated in place, and clusterctl skips already-installed providers. If GitHub API
+   rate-limits clusterctl, export `GITHUB_TOKEN` and retry.
+2. **render-cluster.sh / apply-cluster.sh** - renders
+   `infra/aws/capi/templates/cluster.yaml.tpl` into
+   `infra/aws/generated/capi-rendered/cluster.yaml` with envsubst (fails on unresolved
+   placeholders or malformed outputs), then `kubectl apply -f`. Expect CAPA to create:
+   1 control-plane t4g.medium + 3 worker t4g.small EC2 instances (public IPs, workload
+   SG, Ubuntu 24.04 CAPA AMIs); no load balancer, no CAPA-created security groups.
+   `apply-cluster.sh` waits for the `ecommerce-workload-kubeconfig` secret and
+   `clusterctl get kubeconfig ecommerce-workload -n capi` to succeed, writes
+   `infra/aws/generated/ecommerce-workload.kubeconfig` and checks `/readyz`.
+   At this point the API is reachable through the manager EIP:6443; Nodes may still be
+   NotReady until Calico is installed in step 3. The CCM CRS is applied automatically as
+   soon as the kubeconfig secret exists.
+3. **install-addons.sh** - applies pinned Calico v3.33.1 to the workload cluster, waits
+   for the `aws-cloud-controller-manager` DaemonSet (CRS) and for all nodes `Ready`
+   with providerIDs, applies Gateway API v1.7.0 CRDs, installs NGF chart 2.9.2 with
+   `infra/aws/addons/ngf-values.yaml` (NodePort 30080, externalTrafficPolicy Cluster),
+   verifies `GatewayClass nginx` Accepted, installs metrics-server chart 3.14.0 with
+   `--kubelet-insecure-tls` and waits for `kubectl top nodes`.
+   The NGF data-plane Deployment/Service `ecommerce-gateway-nginx` is created only after
+   the Gateway is applied in step 5.
+4. **init-rds.sh** - reads the RDS master secret from Secrets Manager, connects to
+   `postgres` on `RDS_ENDPOINT:RDS_PORT` with `sslmode=require`, creates
+   `gateway_db`/`inventory_db`/`payments_db` and `gateway_app`/`inventory_app`/
+   `payments_app` (idempotent; passwords generated once into
+   `infra/aws/generated/rds-app-credentials.env`, chmod 600), grants schema access,
+   verifies each app user can connect, and creates/updates Secrets `gateway-db`,
+   `inventory-db`, `payments-db` (key `DATABASE_URL`, `sslmode=require`) in namespace
+   `ecommerce`. Delete the credentials file to rotate passwords on the next run.
+5. **deploy-app.sh** - deletes prior migration Jobs, applies
+   `infra/k8s/overlays/aws` (GHCR images + `imagePullPolicy: Always`, `CORS_ORIGINS`,
+   no Postgres), waits for `migrate-gateway`/`migrate-inventory`/`migrate-payments` Jobs,
+   rolls out gateway/inventory/payments, waits for NGF data plane and asserts HTTP
+   NodePort 30080, prints pods/HPAs/Gateway, and best-effort curls
+   `http://127.0.0.1/healthz` (HAProxy) and `CLOUDFRONT_API_URL/healthz`. If
+   `GITHUB_PAGES_ORIGIN` differs from `https://davidk4leido5.github.io`, it overrides
+   `CORS_ORIGINS` on the gateway Deployment.
+   **Private GHCR packages**: export `GHCR_TOKEN=<PAT with read:packages>` (and optionally
+   `GHCR_USERNAME`, default `davidk4leido5`) before running; the script creates
+   `ecommerce/ghcr-pull` and patches the `ecommerce/default` ServiceAccount so pods and
+   Jobs inherit `imagePullSecrets`. With public packages no token is needed.
+
+### Manual verification after step 5
+
+```bash
+# Manager cluster: CAPI objects and controller health
+kubectl -n capi get cluster,awscluster,kubeadmcontrolplane,machinedeployment,machine -o wide
+kubectl get providers.clusterctl.cluster.x-k8s.io -A
+kubectl -n capa-system logs deploy/capa-controller-manager --tail=50
+
+# Workload cluster (use the generated kubeconfig)
+export KUBECONFIG=~/ecommerce-aws-gcp-azure/infra/aws/generated/ecommerce-workload.kubeconfig
+kubectl get nodes -o wide
+kubectl get nodes -o custom-columns='NAME:.metadata.name,PROVIDER_ID:.spec.providerID'
+kubectl -n kube-system get pods -l k8s-app=aws-cloud-controller-manager
+kubectl -n kube-system get pods -l k8s-app=calico-node
+kubectl -n nginx-gateway get pods
+kubectl -n ecommerce get pods,hpa,gateway,svc
+kubectl -n ecommerce get svc ecommerce-gateway-nginx -o jsonpath='{.spec.ports[?(@.port==80)].nodePort}{"\n"}'  # expect 30080
+kubectl top nodes
+
+# In-cluster path: manager HAProxy -> NodePort -> NGF -> gateway
+curl -fsS http://127.0.0.1/healthz
+
+# Public path (CloudFront -> manager:80 -> NodePort -> gateway)
+curl -fsS "${CLOUDFRONT_API_URL%/}/healthz"
+```
+
+Storefront: open `GITHUB_PAGES_ORIGIN` (GitHub Pages). Browser calls the API at
+`CLOUDFRONT_API_URL`; the gateway allows that origin via `CORS_ORIGINS`. The static
+storefront's API base URL is configured by the Pages workflow (rendered from
+`CLOUDFRONT_API_URL`); redeploy Pages if the CloudFront domain changed.
+
+## Local validation performed (no AWS access)
+
+All validation used synthetic Terraform outputs (same shape as `aws-outputs.env`) and
+tools under the gitignored `.tools/` directory; no AWS/terraform command was run.
+
+* **Kustomize**: `kubectl kustomize infra/k8s/overlays/aws` (15 resources) and
+  `.../overlays/local` (22 resources) both build. AWS output inspected for GHCR images
+  (`ghcr.io/davidk4leido5/ecommerce-{gateway,inventory,payments}:latest`),
+  `imagePullPolicy: Always` on all 3 Deployments + 3 migration Jobs, `CORS_ORIGINS`,
+  DB secret references, and absence of local Postgres resources. Local overlay unchanged.
+* **kubeconform v0.8.0 (strict)**: all 16 rendered CAPI/CAPA resources valid against
+  JSON schemas generated from the official CAPI v1.15.0 core/bootstrap/control-plane and
+  CAPA v2.13.1 CRDs (owner enum keys `apiserver-lb`/`lb`/`controlplane`/`node`, KCP
+  certSANs, `publicIP`, CRS `addons.cluster.x-k8s.io/v1beta1`, ...). Built-in resources
+  validated against kubeconform's upstream Kubernetes schemas: AWS overlay 15/15 valid,
+  local overlay 22/22 valid, Cluster Autoscaler add-on 5/5 valid, embedded AWS CCM
+  manifest (extracted from the CRS ConfigMap) 5/5 valid.
+* **Helm**: `helm template` of NGF chart 2.9.2 with `ngf-values.yaml` (pulled from
+  `oci://ghcr.io/nginx/charts/nginx-gateway-fabric:2.9.2`) renders GatewayClass `nginx`,
+  NginxProxy `service.type=NodePort`, `nodePorts: [{listenerPort: 80, port: 30080}]`,
+  `externalTrafficPolicy: Cluster`, and 12/12 resources valid with kubeconform.
+  `metrics-server` chart 3.14.0 with `metrics-server-values.yaml` renders
+  `--kubelet-insecure-tls` (9/9 valid). (A single-item `--set args={...}` was found to
+  fail on the metrics-server chart, hence the values file.)
+* **Scripts**: `bash -n` passes on all 9 scripts; ShellCheck v0.12.0 `-x -S warning`
+  is clean on all 9. `render-cluster.sh` was exercised end-to-end with synthetic outputs
+  and renders the expected endpoint, subnets, certSANs, hosts entries, SG overrides and
+  instance profiles. `preflight.sh` was exercised with mocked AWS/kubectl/systemctl and
+  passes. `init-rds.sh` was exercised end-to-end against a temporary local PostgreSQL 17
+  container with mocked `aws`/`kubectl`/`psql`: it created `gateway_db`/`inventory_db`/
+  `payments_db` owned by `gateway_app`/`inventory_app`/`payments_app`, verified DDL as
+  `gateway_app`, wrote chmod-600 credentials, created the three Kubernetes Secrets, and
+  an idempotent re-run reused the same passwords.
+* **Not validated live (requires AWS)**: actual EC2 provisioning, CAPA AMI lookup in
+  ap-southeast-1, IAM bootstrap, RDS connectivity, HAProxy sync against real Machines,
+  NGF/Calico/CCM readiness, CloudFront propagation, GHCR visibility, and the autoscaler.
+
+## Known limitations and open questions
+
+1. **RDS in default VPC**: the user's existing `database-1` (172.31.19.109) cannot be
+   reached from the 10.30.0.0/16 VPC. If the user insists on reusing it, the Terraform
+   wiring (`RDS_ENDPOINT`, `RDS_MASTER_SECRET_ARN`) would need VPC peering or the
+   workload/manager would need to live in the default VPC. The scripts are agnostic: they
+   read RDS_* from `aws-outputs.env`; only the network path would change.
+2. **Private GHCR packages**: default runbook assumes the three packages are public.
+   Until then, `deploy-app.sh` with `GHCR_TOKEN` works via `ghcr-pull` + default
+   ServiceAccount patch; add-on installs do not touch app images.
+3. **CAPA AMI availability**: the lookup is per exact Kubernetes patch version and
+   region. `preflight.sh` confirms it and prints alternatives; `KUBERNETES_VERSION`
+   can be overridden without editing templates. If no AMI exists at all, build a custom
+   Ubuntu 24.04 AMI with image-builder or set `AWSMachineTemplate.spec.template.spec.ami.id`.
+4. **Single control plane**: 1 x t4g.medium means a control-plane replacement or AZ
+   event causes API downtime until KCP recreates it. Fine for a learning/demo cluster;
+   raise `KubeadmControlPlane.spec.replicas` to 3 for production (needs 3 subnets/AZs or
+   multi-AZ public subnets; HAProxy tolerates multiple backends).
+5. **CAPI v1.16 removes v1beta1**: this setup uses v1beta1 core/bootstrap/control-plane
+   objects because CAPA v2.13.1 implements the v1beta1 contract. Before upgrading CAPI
+   to v1.16, move to a CAPA release implementing the v1beta2 contract and switch the
+   Cluster/KCP/MachineDeployment/KubeadmConfigTemplate manifests to v1beta2.
+6. **Cluster Autoscaler** is optional and untested live. It scales MachineDeployments
+   only (HPA scales pods first); with 3 t4g.small nodes the default 100m CPU requests
+   often fit without new nodes, so scale-up may not trigger unless the cluster is busy.
+   `--node-group-auto-discovery=clusterapi:namespace=capi,clusterName=ecommerce-workload`
+   and the MD min/max annotations are already in the manifests.
+7. **HAProxy sync timing**: backends update every 10s from CAPI Machines' InternalIPs.
+   Right after machines appear, `:6443` may briefly return 503 until the sync tick runs
+   (`sudo systemctl start haproxy-sync.service` forces a refresh).
+8. **No EBS CSI / storage class**: the apps need no persistent volumes (RDS is external).
+   If PVCs are added later, install the AWS EBS CSI driver and its IAM policy
+   (`ControlPlane.EnableCSIPolicy` in clusterawsadm config).
+9. **cloud-init/kube-proxy**: kubeadm defaults are used for kube-proxy (iptables mode) and
+   CoreDNS; no service CIDR conflict with the VPC or Calico pod CIDR.
+10. **Node placement**: worker MachineDeployments do not set `failureDomain`, so CAPA
+    places all workers in the first public subnet (10.30.0.0/24); control-plane failure
+    domains may spread across both public subnets. This is fine for the demo; add
+    `failureDomain: ap-southeast-1a/1b` per MD to spread workers.
+
+## Files
+
+```
+infra/aws/capi/
+  README.md                      this runbook + design notes
+  preflight.sh                   read-only pre-apply checks (run on manager)
+  render-cluster.sh              envsubst render of the template -> generated/capi-rendered/cluster.yaml
+  templates/cluster.yaml.tpl     Cluster, AWSCluster, KCP, AWSMachineTemplates, KubeadmConfigTemplates,
+                                 MachineDeployments, CRS + AWS CCM ConfigMap
+infra/aws/scripts/
+  lib.sh                         env loading, logging, wait helpers
+  install-capi-tools.sh          clusterctl v1.15.0 + clusterawsadm v2.13.1, IAM bootstrap, clusterctl init
+  apply-cluster.sh               apply manifests + wait for workload kubeconfig
+  install-addons.sh              Calico, CCM/nodes wait, Gateway API, NGF, metrics-server, optional CA
+  install-cluster-autoscaler.sh  optional Cluster Autoscaler on the manager
+  init-rds.sh                    RDS DBs/users + ecommerce DB Secrets
+  deploy-app.sh                  AWS overlay deploy, migrations, verification
+infra/aws/addons/
+  ngf-values.yaml                NGF 2.9.2 Helm values (NodePort 30080, externalTrafficPolicy Cluster)
+  metrics-server-values.yaml     metrics-server chart 3.14.0 args (--kubelet-insecure-tls)
+  cluster-autoscaler.yaml        optional Autoscaler (CAPI provider) on the manager cluster
+infra/k8s/overlays/aws/
+  kustomization.yaml             AWS overlay over ../../base (GHCR images, CORS, Always pull)
+infra/aws/generated/             gitignored: aws-outputs.env, kubeconfigs, RDS app creds, addon cache
+```

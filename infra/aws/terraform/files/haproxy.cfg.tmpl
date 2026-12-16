@@ -1,0 +1,63 @@
+# managed-by: haproxy-sync
+# Rendered from /etc/haproxy/haproxy.cfg.tmpl by /usr/local/sbin/haproxy-sync.sh.
+# Do not edit /etc/haproxy/haproxy.cfg directly: it is overwritten on every sync.
+#
+#   :6443 TCP passthrough -> CAPI control-plane machines :6443 (workload kube-apiserver;
+#         TLS is terminated by the workload cluster, not by HAProxy).
+#   :80   HTTP            -> all workload machines :30080 (NGINX Gateway Fabric NodePort;
+#         CloudFront terminates viewer HTTPS and connects to the manager EIP over HTTP/80).
+
+global
+    log /dev/log local0
+    log /dev/log local1 notice
+    chroot /var/lib/haproxy
+    stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+    stats timeout 30s
+    user haproxy
+    group haproxy
+    daemon
+    maxconn 4096
+
+defaults
+    log global
+    mode tcp
+    option tcplog
+    option dontlognull
+    option redispatch
+    retries 3
+    timeout connect 5s
+    timeout client 60s
+    timeout server 60s
+    timeout check 5s
+
+frontend workload-api
+    bind *:6443
+    mode tcp
+    option tcplog
+    timeout client 60s
+    default_backend workload-api-backend
+
+backend workload-api-backend
+    mode tcp
+    balance roundrobin
+    # TLS handshake health check: route only to control-plane machines whose
+    # kube-apiserver answers TLS. No client certificate is presented by the check.
+    default-server inter 5s fastinter 2s downinter 5s fall 3 rise 2
+__API_SERVERS__
+
+frontend workload-http
+    bind *:80
+    mode http
+    option httplog
+    option forwardfor
+    timeout http-request 30s
+    timeout http-keep-alive 60s
+    default_backend workload-http-backend
+
+backend workload-http-backend
+    mode http
+    balance roundrobin
+    # TCP connect health check: NGF's NodePort accepts connections only when a
+    # ready data-plane pod exists behind kube-proxy; no HTTP check path is assumed.
+    default-server inter 5s fall 3 rise 2
+__WEB_SERVERS__

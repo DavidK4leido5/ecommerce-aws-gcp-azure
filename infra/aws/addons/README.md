@@ -1,0 +1,62 @@
+# Workload-cluster add-ons (AWS)
+
+Installed by `infra/aws/scripts/install-addons.sh` on the **workload** cluster unless noted.
+The full run order and design rationale live in `infra/aws/capi/README.md`.
+
+| Add-on | Version | How it is installed |
+| --- | --- | --- |
+| AWS Cloud Controller Manager (CCM) | v1.35.3 | Not here: embedded as a `ClusterResourceSet` (`crs-ccm`) + ConfigMap in `infra/aws/capi/templates/cluster.yaml.tpl`. Required for Node providerID / uninitialized taint (see README). |
+| Calico CNI | v3.33.1 | Downloaded from the pinned Calico release at install time (sha256 checked), applied with `kubectl apply`. Default pod CIDR 192.168.0.0/16 matches `Cluster.spec.clusterNetwork`. |
+| Gateway API CRDs | v1.7.0 | Downloaded from the pinned Gateway API release (sha256 checked), `standard-install.yaml`, applied before NGF. |
+| NGINX Gateway Fabric | chart 2.9.2 | `helm upgrade --install ngf oci://ghcr.io/nginx/charts/nginx-gateway-fabric --version 2.9.2 -n nginx-gateway --create-namespace -f infra/aws/addons/ngf-values.yaml` against the workload kubeconfig. |
+| metrics-server | chart 3.14.0 | Helm chart in `kube-system` with `infra/aws/addons/metrics-server-values.yaml` (`args: [--kubelet-insecure-tls]`; kubeadm kubelet serving certs are self-signed). Exposes `metrics.k8s.io` for HPAs and `kubectl top`. |
+| Cluster Autoscaler (optional) | v1.35.3 | `install-addons.sh --with-cluster-autoscaler` or `install-cluster-autoscaler.sh`. Runs on the **manager** cluster (namespace `cluster-autoscaler`) with the CAPI cloud provider; scales MachineDeployments in `capi`. |
+
+## NGF NodePort pinning (`ngf-values.yaml`)
+
+The base manifests define Gateway `ecommerce-gateway` (GatewayClass `nginx`, HTTP listener
+:80) in namespace `ecommerce`. NGF creates data-plane Deployment/Service
+`ecommerce-gateway-nginx` for that Gateway. We pin:
+
+* `nginx.service.type=NodePort`
+* `nginx.service.nodePorts: [{port: 30080, listenerPort: 80}]` - the NGF chart maps
+  `listenerPort` (Gateway listener port 80) to the Service NodePort `port` (30080).
+* `nginx.service.externalTrafficPolicy=Cluster` - the chart default is `Local`, which
+  would drop traffic on any node that does not host the NGF pod. `Cluster` lets the
+  manager HAProxy health-check and route `:80` to every workload node's `:30080`.
+
+The manager HAProxy forwards `:80` to all workload Machines' InternalIP:30080; CloudFront
+terminates HTTPS in front of the manager EIP and forwards HTTP to `:80`. No TLS listener
+is configured on the Gateway.
+
+## Cluster Autoscaler notes (`cluster-autoscaler.yaml`)
+
+* Runs in the **manager** K3s cluster, namespace `cluster-autoscaler`, because it needs
+  the CAPI objects (MachineDeployments in `capi`). `install-cluster-autoscaler.sh`
+  creates Secret `cluster-autoscaler/workload-kubeconfig` from
+  `infra/aws/generated/ecommerce-workload.kubeconfig`; the Deployment mounts it at
+  `/mnt/workload-kubeconfig` for `--kubeconfig`.
+* Flags: `--cloud-provider=clusterapi`, `--kubeconfig=/mnt/workload-kubeconfig`,
+  `--clusterapi-cloud-config-authoritative` (use in-cluster SA for the management
+  cluster), `--node-group-auto-discovery=clusterapi:namespace=capi,clusterName=ecommerce-workload`,
+  `--leader-elect=false`, `--v=2`.
+* RBAC: ClusterRole `cluster-autoscaler-management` grants read on CAPI objects and
+  update/patch on MachineDeployments and their scale subresource. The workload kubeconfig
+  is the admin kubeconfig from `clusterctl get kubeconfig`, so no extra workload RBAC is
+  needed.
+* Node-group bounds come from annotations already present on the MachineDeployments in
+  `infra/aws/capi/templates/cluster.yaml.tpl`:
+  `cluster.x-k8s.io/cluster-api-autoscaler-node-group-min-size` / `-max-size`
+  (gateway 1-2, inventory 1-3, payments 1-1).
+* CA only scales nodes when pods are Pending due to insufficient resources; HPA
+  (base `hpa.yaml`) does the pod-level scaling first. Remove the Deployment to opt out;
+  the annotations are harmless without CA.
+
+## Version sources
+
+* Calico v3.33.1: tested Kubernetes versions 1.35, 1.36, 1.37.
+* Gateway API v1.7.0 + NGF chart 2.9.2: same pair as `infra/scripts/install-addons.ps1`
+  (local stack).
+* metrics-server chart 3.14.0 / metrics-server v0.9.x: same chart as local.
+* Cluster Autoscaler `cluster-autoscaler-1.35.3` (matches workload K8s 1.35; CAPI provider
+  and `--clusterapi-cloud-config-authoritative` verified in the 1.35.3 source).

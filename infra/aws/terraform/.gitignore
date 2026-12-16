@@ -1,0 +1,17 @@
+# Local Terraform working files (module-local safety net; the repo root .gitignore
+# also covers .terraform/, *.tfstate*, *.tfplan, *.tfvars and infra/aws/generated/).
+.terraform/
+.terraform.lock.hcl.bak
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+crash.*.log
+*.tfvars
+!*.tfvars.example
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc

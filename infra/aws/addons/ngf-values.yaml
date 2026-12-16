@@ -1,0 +1,22 @@
+# Helm values for NGINX Gateway Fabric (NGF) 2.9.2 on the AWS workload cluster.
+# Installed by infra/aws/scripts/install-addons.sh:
+#   helm upgrade --install ngf oci://ghcr.io/nginx/charts/nginx-gateway-fabric \
+#     --version 2.9.2 -n nginx-gateway --create-namespace -f infra/aws/addons/ngf-values.yaml
+#
+# The base manifests define Gateway 'ecommerce-gateway' (GatewayClass nginx, HTTP :80) in
+# namespace ecommerce. NGF creates the data-plane Deployment/Service 'ecommerce-gateway-nginx'.
+# We pin that Service to NodePort 30080 (Gateway listener port 80); the manager HAProxy
+# listens on :80 and forwards to <workload-node>:30080, and CloudFront terminates HTTPS
+# on its default domain in front of the manager EIP.
+nginx:
+  service:
+    type: NodePort
+    # Cluster (not the chart default Local): traffic arriving at ANY node on :30080 is
+    # forwarded to the NGF pod, so HAProxy can health-check and route to all workload nodes.
+    externalTrafficPolicy: Cluster
+    nodePorts:
+      - port: 30080
+        listenerPort: 80
+nginxGateway:
+  productTelemetry:
+    enable: false

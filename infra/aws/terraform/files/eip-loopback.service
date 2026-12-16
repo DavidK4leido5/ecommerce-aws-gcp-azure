@@ -1,0 +1,15 @@
+[Unit]
+Description=Add the manager Elastic IP to loopback (local access to <EIP>:6443 without an internet hairpin)
+After=network-online.target
+Wants=network-online.target
+Before=k3s.service haproxy.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/ecommerce/manager.env
+# "-" prefix tolerates "RTNETLINK answers: File exists" on reboot.
+ExecStart=-/usr/sbin/ip addr add ${MANAGER_PUBLIC_IP}/32 dev lo
+
+[Install]
+WantedBy=multi-user.target

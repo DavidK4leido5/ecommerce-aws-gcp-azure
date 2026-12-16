@@ -1,0 +1,11 @@
+[Unit]
+Description=Sync HAProxy backends from CAPI Machines (ecommerce-workload)
+Documentation=file:///etc/haproxy/haproxy.cfg.tmpl
+After=network-online.target k3s.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/haproxy-sync.sh
+TimeoutStartSec=60
+Nice=10

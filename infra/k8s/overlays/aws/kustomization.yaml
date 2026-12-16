@@ -1,0 +1,71 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# AWS workload overlay: runs the same base Deployments/HPAs/Gateway API manifests
+# that are exercised locally, but pulls CI-built images from GHCR and talks to
+# Amazon RDS PostgreSQL instead of the in-cluster Postgres used by overlays/local.
+#
+# Prerequisites (run on the manager, see infra/aws/capi/README.md):
+#   1. Workload cluster is up and addons are installed (Calico, Gateway API, NGF NodePort 30080).
+#   2. infra/aws/scripts/init-rds.sh created namespace ecommerce, the three databases/users,
+#      and Secrets gateway-db / inventory-db / payments-db (DATABASE_URL, sslmode=require).
+#   3. GHCR packages ghcr.io/davidk4leido5/ecommerce-{gateway,inventory,payments}:latest are public.
+#      For private packages, deploy-app.sh optionally creates the ghcr-pull secret and attaches
+#      it to the ecommerce/default ServiceAccount when GHCR_TOKEN is set.
+#
+# No local Postgres, no local DB secrets: base references the secrets by name only.
+resources:
+  - ../../base
+
+# Build-stamped :latest images are pulled on every pod start / migration run.
+images:
+  - name: ecommerce-gateway
+    newName: ghcr.io/davidk4leido5/ecommerce-gateway
+    newTag: latest
+  - name: ecommerce-inventory
+    newName: ghcr.io/davidk4leido5/ecommerce-inventory
+    newTag: latest
+  - name: ecommerce-payments
+    newName: ghcr.io/davidk4leido5/ecommerce-payments
+    newTag: latest
+
+patches:
+  # imagePullPolicy: Always for every app Deployment (base uses IfNotPresent for local tags).
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      namespace: ecommerce
+      labelSelector: app.kubernetes.io/part-of=ecommerce
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Always
+
+  # imagePullPolicy: Always for every migration Job (they also run GHCR :latest images).
+  - target:
+      group: batch
+      version: v1
+      kind: Job
+      namespace: ecommerce
+      labelSelector: app.kubernetes.io/component=migration
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Always
+
+  # Storefront is hosted on GitHub Pages and calls the API through CloudFront (HTTPS).
+  # Default origin is the project Pages origin; deploy-app.sh overrides this at deploy time
+  # when GITHUB_PAGES_ORIGIN in aws-outputs.env differs from the default.
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      namespace: ecommerce
+      name: gateway
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: CORS_ORIGINS
+          value: https://davidk4leido5.github.io

@@ -1,0 +1,71 @@
+#cloud-config
+# Managed by Terraform: infra/aws/terraform/templates/user-data.yaml.tftpl
+# Delivered to EC2 as gzip+base64 user data (see manager.tf); edit the files under
+# files/ and templates/ in the Terraform module instead of editing the instance.
+hostname: ${hostname}
+preserve_hostname: false
+manage_etc_hosts: false
+package_update: true
+package_upgrade: false
+packages:
+  - ca-certificates
+  - curl
+  - gnupg
+  - jq
+  - git
+  - gettext-base
+  - unzip
+  - haproxy
+  - rsyslog
+  - postgresql-client
+  - iptables
+  - conntrack
+write_files:
+  - path: /etc/ecommerce/manager.env
+    owner: root:root
+    permissions: '0644'
+    content: |
+      ${replace(chomp(manager_env), "\n", "\n      ")}
+  - path: /usr/local/sbin/ecommerce-manager-bootstrap.sh
+    owner: root:root
+    permissions: '0755'
+    content: |
+      ${replace(chomp(bootstrap_script), "\n", "\n      ")}
+  - path: /usr/local/sbin/haproxy-sync.sh
+    owner: root:root
+    permissions: '0755'
+    content: |
+      ${replace(chomp(haproxy_sync_script), "\n", "\n      ")}
+  - path: /etc/haproxy/haproxy.cfg.tmpl
+    owner: root:root
+    permissions: '0644'
+    content: |
+      ${replace(chomp(haproxy_cfg_template), "\n", "\n      ")}
+  - path: /etc/systemd/system/eip-loopback.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      ${replace(chomp(eip_loopback_service), "\n", "\n      ")}
+  - path: /etc/systemd/system/haproxy-sync.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      ${replace(chomp(haproxy_sync_service), "\n", "\n      ")}
+  - path: /etc/systemd/system/haproxy-sync.timer
+    owner: root:root
+    permissions: '0644'
+    content: |
+      ${replace(chomp(haproxy_sync_timer), "\n", "\n      ")}
+  - path: /etc/rancher/k3s/config.yaml
+    owner: root:root
+    permissions: '0644'
+    content: |
+      ${replace(chomp(k3s_config), "\n", "\n      ")}
+  - path: /etc/profile.d/kubeconfig.sh
+    owner: root:root
+    permissions: '0644'
+    content: |
+      ${replace(chomp(kubeconfig_profile), "\n", "\n      ")}
+runcmd:
+  - [ systemctl, daemon-reload ]
+  - [ /usr/local/sbin/ecommerce-manager-bootstrap.sh ]

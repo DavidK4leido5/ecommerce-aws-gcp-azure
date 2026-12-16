@@ -1,0 +1,56 @@
+# Copy this file to terraform.tfvars (gitignored) and adjust the values marked TODO.
+#   Copy-Item terraform.tfvars.example terraform.tfvars      (PowerShell)
+#   cp terraform.tfvars.example terraform.tfvars             (bash)
+#
+# Terraform uses the existing EC2 key pair created in the AWS console by default.
+# No aws_access_key_id / secret key ever goes in this file: configure credentials
+# once with "aws configure" (or SSO / environment variables) before terraform apply.
+
+aws_region   = "ap-southeast-1"
+cluster_name = "ecommerce-workload"
+environment  = "demo"
+
+# TODO: your current public IP in CIDR form. Find it with:
+#   curl -s https://checkip.amazonaws.com
+# Example: "203.0.113.10/32" (0.0.0.0/0 is rejected).
+admin_cidr = "203.0.113.10/32"
+
+# Existing EC2 key pair (created in the console). Reused by the manager and by
+# CAPI AWSMachineTemplates (SSH_KEY_NAME output).
+ssh_key_name    = "ec2-access-key-pair"
+create_key_pair = false
+# To create a new key pair instead:
+#   create_key_pair      = true
+#   ssh_public_key_path  = "~/.ssh/ecommerce-aws.pub"
+
+# Only used to format MANAGER_SSH_COMMAND (never read by Terraform). Default
+# assumes ~/.ssh; if your private key is the repo-root ec2-access-key-pair.pem,
+# use "./ec2-access-key-pair.pem" instead.
+ssh_private_key_path = "~/.ssh/ec2-access-key-pair.pem"
+
+# Optional AWS Budget: created only when budget_alert_email is non-empty (and
+# enable_budget = true). Alerts at 80% actual and 100% forecasted. Full-stack
+# demo spend is roughly USD 140-170/month on-demand; 100 gives an early warning.
+enable_budget      = true
+budget_alert_email = ""
+budget_limit_usd   = "100"
+
+# Static storefront origin for gateway CORS (GITHUB_PAGES_ORIGIN output).
+github_pages_origin = "https://davidk4leido5.github.io"
+
+# --- Optional overrides (defaults shown) -------------------------------------
+# cloudfront_price_class = "PriceClass_All"   # or PriceClass_200 / PriceClass_100
+# manager_k3s_version    = "v1.36.8+k3s1"
+# manager_helm_version   = "v3.22.2"
+# manager_instance_type  = "t4g.medium"
+# rds_engine_version     = "17.12"
+# rds_instance_class     = "db.t4g.micro"
+# rds_allocated_storage  = 20
+# rds_multi_az           = false
+#
+# Existing-RDS mode (RDS creation kept separable; default creates Terraform RDS):
+# create_rds = false
+# existing_rds_endpoint           = "database-1.xxxx.ap-southeast-1.rds.amazonaws.com"
+# existing_rds_port               = 5432
+# existing_rds_master_secret_arn  = "arn:aws:secretsmanager:ap-southeast-1:123456789012:secret:..."
+# existing_rds_master_username    = "dbadmin"
