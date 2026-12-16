@@ -9,8 +9,8 @@
   },
   "scripts": {
     "build": "pnpm --filter @ecommerce/contracts build && pnpm --filter \"./apps/*\" build",
-    "typecheck": "pnpm -r typecheck",
-    "test": "pnpm -r test",
+    "typecheck": "pnpm --filter @ecommerce/contracts build && pnpm -r typecheck",
+    "test": "pnpm --filter @ecommerce/contracts build && pnpm -r test",
     "check": "pnpm typecheck && pnpm test && pnpm build",
     "local:addons": "powershell -NoProfile -ExecutionPolicy Bypass -File infra/scripts/install-addons.ps1",
     "local:build": "powershell -NoProfile -ExecutionPolicy Bypass -File infra/scripts/build-images.ps1",
