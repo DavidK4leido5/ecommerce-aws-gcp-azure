@@ -183,6 +183,29 @@ Two live runs happened on the Singapore stack (managed by the user; not rerun by
 
    **Retest required:** the live gateway still runs the pre-change image and the cluster still has the old overlay until the new image builds and the overlay is applied. After deploy, rerun `aws-live-run.ps1 -SkipSmoke -SkipBrowser` and check: error-rate panels read 0% (not empty), gateway/inventory pods each show per-pod CPU/memory, inventory gRPC calls split across both inventory pods, node CPU rises above the old ~52% cap, and p95 improves from ~230ms at 800 req/s. If p95 is still too high after both replicas are balanced, options are a staged ramp (reach ~80-100 VUs first, wait for the ~2 min node join, then ramp to 160) or lowering `-PeakVus`; raising HPA max beyond 2 adds VPS cost and needs approval.
 
+### Node-platform optimizations checked against the live stack (2026-12-17)
+
+Before changing node infrastructure, each generic EC2 tuning suggestion was checked against the repo and the live Singapore stack:
+
+| Suggestion | Finding on this stack | Action now |
+|---|---|---|
+| Switch root EBS from gp2 to gp3 | **Already gp3 everywhere.** Live `describe-volumes`: manager 30 GB gp3, five workload nodes 20 GB gp3 each (130 GB total), each with 3000 IOPS and 125 MB/s throughput. `manager.tf` sets `volume_type = "gp3"`; every `AWSMachineTemplate` in `capi/templates/cluster.yaml.tpl` sets `rootVolume: {size: 20, type: gp3}`. There is no gp2 or 8 GB/100 IOPS volume. Total EBS is already well above the 30 GB Free Tier allowance, so reducing it is a cost decision, not an IOPS fix. | No change. |
+| Bake a custom AMI | **Already prebuilt by CAPA.** Workload nodes use CAPA Ubuntu 24.04 Kubernetes images (owner 819546954734, `imageLookupFormat: capa-ami-{{.BaseOS}}-?{{.K8sVersion}}-*`) with containerd, kubeadm and kubelet included. `KubeadmConfigTemplate` only writes the manager hostname to `/etc/hosts` and runs kubeadm join; there are no apt installs or image pulls in user_data. In the 17:00 run, nodes went from launch to Ready in 54 s (gateway) and 59 s (inventory); pod image pull took about 13 s. App images are `:latest` and `imagePullPolicy: Always`, so baking them into an AMI would go stale on every deploy. | No custom AMI now. Revisit only if node join or image pull becomes a measured bottleneck. |
+| Disable swap / minimal OS / Flannel / kube-reserved | Swap is already disabled by kubelet defaults; total node memory is 1 GiB with 811 Mi allocatable. Live `kubectl top nodes` idle usage is ~510 to 530 Mi (50 to 64%) on the t3.micro nodes; no `MemoryPressure`, `DiskPressure`, OOM or eviction events existed. Calico uses ~82 to 123 Mi per node and kube-proxy ~12 to 26 Mi. `kube-reserved=250Mi` would cut allocatable to ~561 Mi without evidence of memory pressure and could hurt scheduling; switching OS or CNI means rebuilding the whole live cluster. | Defer. Revisit only if the next run shows OOM evictions or memory-pressure conditions. |
+| EC2 Auto Scaling warm pool | **Not applicable architecture.** Workload nodes are Cluster API `MachineDeployment`s managed by CAPA and Cluster Autoscaler, not EC2 Auto Scaling Groups, so there is no ASG warm-pool feature to enable. Emulating it with always-on `min replicas 2` adds three extra VPS at baseline cost; a custom stopped-node pool adds machinery for a node join that is already ~1 minute. | Defer. Prefer a staged k6 ramp or lower `-PeakVus` if the warm-up window dominates p95. |
+
+**What is worth changing now** is already in commit `50aa276`: gateway gRPC `round_robin` across the headless inventory/payments Services (the measured cause of the idle second inventory VPS) and 1500m pod CPU limits (the measured throttle on nodes that were only ~52% busy). Deploy those two changes and rerun the load test before doing node-platform work; otherwise it is hard to tell which change moved p95.
+
+Next run measurements to capture before choosing any node-platform optimization:
+
+- Gateway p50/p95/p99 and inventory `GetStock` p95 while both replicas are Ready.
+- Inventory gRPC calls per pod (should split across both after round_robin; previously 100% on one).
+- Node CPU and memory on the gateway/inventory pools (higher CPU is expected with 1500m limits; watch for >85% CPU or memory pressure).
+- Node launch -> Ready time and pod pull -> Ready time from the watcher events.
+- Any OOM, eviction, `MemoryPressure`, `DiskPressure`, or image-pull errors in the next watcher evidence.
+
+Decision rules after that run: app-level tail latency with nodes under ~60% CPU points to per-request work (profiling/caching/Node workers), not node sizing; node CPU above ~85% or T3 surplus credits points to more replicas/VPS capacity; OOM or memory pressure justifies kubelet reservations or a lighter OS/CNI; node join above ~2 minutes justifies revisiting image pre-pull or AMI work.
+
 ## Pass criteria
 
 | Gate | Pass |
