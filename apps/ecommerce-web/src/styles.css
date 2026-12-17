@@ -330,6 +330,9 @@ h1, h2, h3, p { overflow-wrap: break-word; }
 .footer-meta p { margin: 0; }
 .footer-label { margin: 0 0 6px !important; font-size: .66rem; font-weight: 700; letter-spacing: .15em; text-transform: uppercase; color: var(--accent); }
 .footer-small { margin-top: 12px !important; font-size: .75rem; color: rgba(247, 242, 232, .45) !important; }
+.footer-links { margin: 8px 0 0 !important; }
+.footer-link { display: inline-flex; align-items: center; gap: 6px; font-size: .8rem; font-weight: 650; color: var(--accent-bright); text-decoration: none; border-bottom: 1px solid rgba(233, 162, 59, .42); padding-bottom: 1px; transition: color .18s ease, border-color .18s ease; }
+.footer-link:hover { color: #fff; border-color: #fff; }
 
 /* Responsive */
 @media (max-width: 1040px) {

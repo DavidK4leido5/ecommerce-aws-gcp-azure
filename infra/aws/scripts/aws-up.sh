@@ -13,7 +13,8 @@
 # Steps (idempotent; completed steps are recorded in infra/aws/generated/aws-up.state):
 #   terraform          terraform init + terraform apply -auto-approve in infra/aws/terraform
 #   wait-manager       wait for SSH, cloud-init/bootstrap, K3s Ready, HAProxy + trusted Let's
-#                      Encrypt TLS on 127.0.0.1:443, and API_HOSTNAME DNS -> manager EIP
+#                      Encrypt TLS on 127.0.0.1:443, and API_HOSTNAME DNS -> manager EIP;
+#                      copy ops basic-auth credentials to infra/aws/generated/ops-basic-auth.txt
 #   sync-repo          clone or fast-forward the repo on the manager (~/ecommerce-aws-gcp-azure),
 #                      copy infra/aws/generated/aws-outputs.env, stage GHCR_TOKEN if set
 #   preflight          infra/aws/capi/preflight.sh
@@ -24,6 +25,15 @@
 #   init-rds           infra/aws/scripts/init-rds.sh
 #   deploy-app         infra/aws/scripts/deploy-app.sh
 #   pages              gh variable set API_BASE_URL + gh workflow run frontend-pages.yml
+#
+# Ops basic auth (HAProxy /ops* and /api/ops* only, on the HTTPS frontend):
+#   - The manager bootstrap generates OPS_AUTH_USER/OPS_AUTH_PASSWORD once in
+#     /etc/haproxy/ops-basic-auth.env (root-only 0600); haproxy-sync.sh renders the
+#     HAProxy userlist. Storefront and other /api/* routes stay public.
+#   - wait-manager copies the credentials to infra/aws/generated/ops-basic-auth.txt
+#     (mode 600, gitignored) without printing the password. If that local copy is
+#     missing when a later step runs (for example after --resume), the next manager
+#     step fetches it. Retrieve manually: ssh <key> ubuntu@<eip> 'sudo cat /etc/haproxy/ops-basic-auth.env'.
 #
 # Prerequisites:
 #   - terraform >= 1.9 (PATH, portable .tools/terraform/terraform.exe, or TERRAFORM_BIN)
@@ -53,7 +63,8 @@
 #     step sets GitHub variable API_BASE_URL to the new output and triggers frontend-pages.yml.
 #   - Steps run on the manager over SSH. If the local terminal dies mid-step, inspect the
 #     manager (~/ecommerce-aws-gcp-azure, infra/aws/generated/) and re-run with --resume.
-#   - Reads only terraform.tfvars and the generated aws-outputs.env; never .env or *.pem.
+#   - Reads terraform.tfvars, the generated aws-outputs.env and the manager's
+#     /etc/haproxy/ops-basic-auth.env; never .env or *.pem.
 #
 # Env overrides: TERRAFORM_BIN, REPO_URL, REPO_BRANCH, GITHUB_REPO, PAGES_REF (main),
 #   MANAGER_REPO_DIR, GHCR_TOKEN, GHCR_USERNAME, GHCR_PACKAGES_PRIVATE, AWS_PROFILE (standard),
@@ -113,6 +124,8 @@ CERT_GRACE="${CERT_GRACE:-180}"
 API_VERIFY_RETRIES="${API_VERIFY_RETRIES:-6}"
 API_VERIFY_DELAY="${API_VERIFY_DELAY:-5}"
 PAGES_REF="${PAGES_REF:-main}"
+OPS_AUTH_LOCAL_FILE="${GENERATED_DIR}/ops-basic-auth.txt"
+OPS_AUTH_REMOTE_FILE="${OPS_AUTH_REMOTE_FILE:-/etc/haproxy/ops-basic-auth.env}"
 
 GITHUB_REPO="${GITHUB_REPO:-}"
 PAGES_RUN_URL=""
@@ -292,6 +305,11 @@ elif [ "${RESUME}" -eq 1 ]; then
       log "All steps are already marked complete in ${STATE_FILE} (last completed: ${last})."
       log "Nothing to do. To re-run everything: bash infra/aws/scripts/aws-up.sh$(resume_suffix)"
       log "To re-run only GitHub Pages wiring: bash infra/aws/scripts/aws-up.sh --from pages$(resume_suffix)"
+      if [ ! -s "${OPS_AUTH_LOCAL_FILE}" ]; then
+        log "Ops basic-auth credentials are not saved locally yet (${OPS_AUTH_LOCAL_FILE})."
+        log "Retrieve them from the manager with: sudo cat ${OPS_AUTH_REMOTE_FILE}"
+        log "Or re-run the remaining steps with: bash infra/aws/scripts/aws-up.sh --from wait-manager$(resume_suffix)"
+      fi
       exit 0
     fi
   fi
@@ -337,10 +355,46 @@ confirm_action "${CONFIRM_TEXT}"
 # -----------------------------------------------------------------------------------
 # Manager helpers and step implementations
 # -----------------------------------------------------------------------------------
+# Copy the HAProxy ops basic-auth credentials from the manager without printing or
+# logging the password. Missing remote credentials are a warning, not a failed step:
+# the deployment does not depend on the local copy and sudo cat remains available.
+ops_auth_local_username() {
+  sed -n 's/^OPS_AUTH_USER=//p' "${OPS_AUTH_LOCAL_FILE}" 2>/dev/null | tail -n 1
+}
+
+fetch_ops_basic_auth() {
+  local force="${1:-0}" content user tmp=""
+  if [ "${force}" -ne 1 ] && [ -s "${OPS_AUTH_LOCAL_FILE}" ]; then
+    return 0
+  fi
+  if ! content="$(ssh_run "sudo -n cat $(printf '%q' "${OPS_AUTH_REMOTE_FILE}")" 2>/dev/null)"; then
+    warn "Could not read ops basic-auth credentials on the manager (${OPS_AUTH_REMOTE_FILE})."
+    warn "Existing managers created before this change do not receive updated user-data automatically: copy the current bootstrap.sh, haproxy-sync.sh and haproxy.cfg.tmpl from infra/aws/terraform/files/ to /usr/local/sbin and /etc/haproxy, then run 'sudo /usr/local/sbin/ecommerce-manager-bootstrap.sh'."
+    warn "You can always read the credentials on the manager with: sudo cat ${OPS_AUTH_REMOTE_FILE}"
+    return 0
+  fi
+  if ! grep -Eq '^OPS_AUTH_USER=[A-Za-z0-9._-]{1,32}$' <<< "${content}" \
+    || ! grep -Eq '^OPS_AUTH_PASSWORD=[A-Za-z0-9_-]{16,128}$' <<< "${content}"; then
+    warn "Unexpected content in ${OPS_AUTH_REMOTE_FILE} on the manager; not saving ops basic-auth credentials locally."
+    return 0
+  fi
+  user="$(printf '%s\n' "${content}" | sed -n 's/^OPS_AUTH_USER=//p' | tail -n 1)"
+  mkdir -p "${GENERATED_DIR}"
+  tmp="${OPS_AUTH_LOCAL_FILE}.tmp.$$"
+  ( umask 077; printf '%s\n' "${content}" > "${tmp}" )
+  chmod 600 "${tmp}"
+  mv -f "${tmp}" "${OPS_AUTH_LOCAL_FILE}"
+  log "Ops basic-auth credentials saved to ${OPS_AUTH_LOCAL_FILE} (mode 600, gitignored; username: ${user})"
+  log "  Retrieve from the manager: ${MANAGER_SSH_COMMAND} 'sudo cat ${OPS_AUTH_REMOTE_FILE}'"
+  log "  Local copy: cat ${OPS_AUTH_LOCAL_FILE} (never commit or paste it into CI logs)"
+  return 0
+}
+
 ensure_manager_ssh() {
   load_outputs
   require_outputs MANAGER_SSH_COMMAND MANAGER_PUBLIC_IP API_BASE_URL API_HOSTNAME
   ssh_configure
+  fetch_ops_basic_auth
 }
 
 run_manager_step() {
@@ -476,6 +530,7 @@ step_wait_manager() {
   ssh_forget_host "${SSH_HOST}"
   wait_for_ssh
   wait_for_manager_ready
+  fetch_ops_basic_auth 1
 }
 
 step_sync_repo() {
@@ -704,6 +759,12 @@ final_summary() {
     log "  GitHub Pages  : API_BASE_URL updated on ${repo}; frontend-pages.yml triggered (run URL not fetched yet)"
   fi
   log "  Manager SSH   : ${MANAGER_SSH_COMMAND:-<see ${OUTPUTS_FILE}>}"
+  if [ -s "${OPS_AUTH_LOCAL_FILE}" ]; then
+    log "  Ops basic auth: user $(ops_auth_local_username); file ${OPS_AUTH_LOCAL_FILE}"
+    log "    Retrieve from manager: ${MANAGER_SSH_COMMAND} 'sudo cat ${OPS_AUTH_REMOTE_FILE}'"
+  else
+    warn "Ops basic-auth credentials were not saved locally (${OPS_AUTH_LOCAL_FILE}); retrieve them on the manager with: sudo cat ${OPS_AUTH_REMOTE_FILE}"
+  fi
   log "  Log file      : ${LOG_FILE}"
   log "Verification hints:"
   log "  curl -fsS ${api_base}/healthz"

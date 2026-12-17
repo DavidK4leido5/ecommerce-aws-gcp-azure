@@ -7,7 +7,9 @@
 #   3. Gateway API CRDs v1.7.0
 #   4. NGINX Gateway Fabric chart 2.9.2 (NodePort 30080 for HTTP, externalTrafficPolicy Cluster)
 #   5. metrics-server chart 3.14.0 (--kubelet-insecure-tls so HPA works with kubeadm kubelets)
-#   6. Cluster Autoscaler v1.35.3 (CAPI provider) on the MANAGER cluster, so EC2 worker
+#   6. Lightweight Prometheus in namespace observability (pinned to the platform node) for
+#      the ops dashboard: scrapes ecommerce app pods labeled metrics=enabled on port http
+#   7. Cluster Autoscaler v1.35.3 (CAPI provider) on the MANAGER cluster, so EC2 worker
 #      nodes scale out when pods stay Pending and scale back in when nodes are unneeded.
 #      Opt out with --without-cluster-autoscaler (HPA-only pod scaling).
 #
@@ -25,7 +27,7 @@ for arg in "$@"; do
   case "${arg}" in
     --with-cluster-autoscaler) WITH_AUTOSCALER=1 ;;
     --without-cluster-autoscaler|--no-cluster-autoscaler) WITH_AUTOSCALER=0 ;;
-    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) die "unknown argument: ${arg}" ;;
   esac
 done
@@ -127,7 +129,15 @@ until kube_workload top nodes >/dev/null 2>&1; do
 done
 if kube_workload top nodes >/dev/null 2>&1; then kube_workload top nodes; fi
 
-# --- 6. Cluster Autoscaler (CAPI provider) on the manager cluster ------------------
+# --- 6. Lightweight Prometheus (ops dashboard metrics) ------------------------------
+# Pinned to the platform node; no Grafana/Loki on AWS. The ecommerce namespace is created
+# later by deploy-app.sh, and pod discovery starts scraping its pods as soon as they exist.
+log "applying lightweight Prometheus (namespace observability, platform node)..."
+kube_workload apply -f "${REPO_ROOT}/infra/aws/addons/prometheus.yaml"
+kube_workload -n observability rollout status deployment/prometheus --timeout=180s
+log "Prometheus ready at http://prometheus.observability.svc.cluster.local:9090"
+
+# --- 7. Cluster Autoscaler (CAPI provider) on the manager cluster ------------------
 if [ "${WITH_AUTOSCALER}" -eq 1 ]; then
   bash "${REPO_ROOT}/infra/aws/scripts/install-cluster-autoscaler.sh"
 else
@@ -140,6 +150,7 @@ log "  AWS CCM              : v1.35.3 (ClusterResourceSet crs-ccm)"
 log "  Gateway API          : ${GATEWAY_API_VERSION}"
 log "  NGINX Gateway Fabric : ${NGF_CHART_VERSION} (NodePort 30080, NGF_NAMESPACE=${NGF_NAMESPACE})"
 log "  metrics-server       : chart ${METRICS_SERVER_CHART_VERSION}"
+log "  Prometheus           : quay.io/prometheus/prometheus:v3.17.0 in namespace observability (platform node)"
 if [ "${WITH_AUTOSCALER}" -eq 1 ]; then
   log "  Cluster Autoscaler   : v1.35.3 on the manager cluster (pools gateway-md 1-2, inventory-md 1-2, payments-md 1-2, platform-md 1-1; 1 app pod per micro VPS)"
 fi

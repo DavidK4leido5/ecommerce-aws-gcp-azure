@@ -20,7 +20,7 @@
     "local:status": "powershell -NoProfile -ExecutionPolicy Bypass -File infra/scripts/status.ps1",
     "observe:install": "powershell -NoProfile -ExecutionPolicy Bypass -File infra/observability/install.ps1",
     "load": "powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1",
-    "frontend:build": "node scripts/build-pages.mjs"
+    "frontend:build": "pnpm --filter @ecommerce/web build && node scripts/build-pages.mjs"
   },
   "devDependencies": {
     "typescript": "catalog:"

@@ -11,6 +11,7 @@ The full run order and design rationale live in `infra/aws/capi/README.md`.
 | NGINX Gateway Fabric | chart 2.9.2 | `helm upgrade --install ngf oci://ghcr.io/nginx/charts/nginx-gateway-fabric --version 2.9.2 -n nginx-gateway --create-namespace -f infra/aws/addons/ngf-values.yaml` against the workload kubeconfig. Controller, data plane and cert-generator are pinned to `ecommerce.microservice=platform` (the `platform-md` node, `t3.small`). |
 | metrics-server | chart 3.14.0 | Helm chart in `kube-system` with `infra/aws/addons/metrics-server-values.yaml` (`args: [--kubelet-insecure-tls]`; kubeadm kubelet serving certs are self-signed). Exposes `metrics.k8s.io` for HPAs and `kubectl top`; pinned to `ecommerce.microservice=platform`. |
 | CoreDNS | kubeadm default | Created by kubeadm without a nodeSelector. `install-addons.sh` patches Deployment `kube-system/coredns` to `ecommerce.microservice=platform` and waits for its rollout, so DNS runs on the `t3.small` platform node instead of a service micro VPS. |
+| Prometheus | v3.17.0 | Applied by `install-addons.sh` from `infra/aws/addons/prometheus.yaml` (namespace `observability`, step 6 after metrics-server). Single pod pinned to `ecommerce.microservice=platform`; scrapes app pods' `/metrics` every 15s; 6 h / 350 MB retention in an `emptyDir`; Service `prometheus.observability.svc.cluster.local:9090`. No Grafana/Loki on AWS. |
 | Cluster Autoscaler | v1.35.3 | Installed **by default** by `install-addons.sh` -> `install-cluster-autoscaler.sh` (opt out with `--without-cluster-autoscaler`). Open-source `kubernetes/autoscaler` (Apache-2.0) running on the **manager** cluster (namespace `cluster-autoscaler`) with the CAPI cloud provider; scales MachineDeployments in `capi` so CAPA adds/removes EC2 workers. |
 
 ## NGF NodePort pinning (`ngf-values.yaml`)
@@ -28,12 +29,37 @@ The base manifests define Gateway `ecommerce-gateway` (GatewayClass `nginx`, HTT
 * `nginxGateway.nodeSelector`, `nginx.pod.nodeSelector` (rendered into the NginxProxy
   data-plane pod spec) and `certGenerator.nodeSelector` all select
   `ecommerce.microservice: platform`, so these shared add-on pods run on `platform-md`
-  (`t3.small`, 2 vCPU / 2 GiB). `install-addons.sh` also pins CoreDNS there. The three
-  service micro VPS pools stay dedicated to their single microservice app pod
-  (gateway/inventory/payments). Calico and kube-proxy remain DaemonSets on every node;
-  AWS CCM runs on the control plane. Platform is sized `t3.small` because NGF carries all
-  inbound API traffic and shares the node with CoreDNS, metrics-server and the NGF
-  controller; 1 GiB was judged too tight.
+  (`t3.small`, 2 vCPU / 2 GiB). `install-addons.sh` also pins CoreDNS there and applies
+  the lightweight Prometheus (also pinned to `platform`). The three service micro VPS
+  pools stay dedicated to their single microservice app pod (gateway/inventory/payments).
+  Calico and kube-proxy remain DaemonSets on every node; AWS CCM runs on the control
+  plane. Platform is sized `t3.small` because NGF carries all inbound API traffic and
+  shares the node with CoreDNS, metrics-server, Prometheus and the NGF controller; 1 GiB
+  was judged too tight. Watch its memory during the first live load test.
+
+## Lightweight Prometheus (`prometheus.yaml`)
+
+AWS observability uses the lightweight Option B design: no extra EC2, no Loki, no Grafana.
+
+The manifest creates namespace `observability`, ServiceAccount/ClusterRole/Binding
+`prometheus` (read-only pods/services/endpoints/nodes), ConfigMap `prometheus`,
+Deployment `prometheus` and Service `prometheus:9090`. Prometheus runs on `platform-md`
+via `nodeSelector: ecommerce.microservice: platform` with requests `50m`/`128Mi` and
+limits `300m`/`384Mi`, `--storage.tsdb.retention.time=6h` and
+`--storage.tsdb.retention.size=350MB`, and an `emptyDir` capped at 512Mi.
+
+Scrape config uses Kubernetes pod discovery, keeping only namespace `ecommerce` pods
+with label `metrics=enabled` and container port name `http`; relabeling adds `namespace`,
+`pod`, `service` (from `app.kubernetes.io/name`), `container` and `job` labels. The
+service `metrics-server` supplies live CPU/memory to the gateway's `/api/ops/overview`;
+Prometheus supplies the app request/error/latency series for `/api/ops/metrics`.
+
+The gateway gets `PROMETHEUS_URL=http://prometheus.observability.svc.cluster.local:9090`
+from the AWS overlay. Editing the ConfigMap later needs a Prometheus restart or
+`POST /-/reload` (`--web.enable-lifecycle` is set). No node-exporter, kube-state-metrics,
+kubelet/cAdvisor scraping, recording rules or alerting are included. Not yet
+live-verified: the pod scheduling on the platform node, scrape discovery and memory
+behavior under load.
 
 The API is **self-hosted HTTPS directly on the manager** (no CDN):
 
@@ -119,6 +145,8 @@ The API is **self-hosted HTTPS directly on the manager** (no CDN):
 * Gateway API v1.7.0 + NGF chart 2.9.2: same pair as `infra/scripts/install-addons.ps1`
   (local stack).
 * metrics-server chart 3.14.0 / metrics-server v0.9.x: same chart as local.
+* Prometheus v3.17.0 (image `quay.io/prometheus/prometheus:v3.17.0`), same version as the local
+  kube-prometheus-stack README; config syntax validated with official `promtool` v3.17.0.
 * Cluster Autoscaler `cluster-autoscaler-1.35.3` (matches workload K8s 1.35; open-source
   `kubernetes/autoscaler`, Apache-2.0; CAPI provider and
   `--clusterapi-cloud-config-authoritative` verified in the 1.35.3 source).

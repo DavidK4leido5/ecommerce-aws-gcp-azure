@@ -17,6 +17,7 @@ describe('loadConfig', () => {
       inventoryGrpcUrl: DEFAULT_INVENTORY_GRPC_URL,
       paymentsGrpcUrl: DEFAULT_PAYMENTS_GRPC_URL,
       corsOrigins: [],
+      prometheusUrl: null,
     });
     expect(DEFAULT_PORT).toBe(3000);
     expect(DEFAULT_INVENTORY_GRPC_URL).toBe('inventory:50051');
@@ -31,6 +32,7 @@ describe('loadConfig', () => {
         INVENTORY_GRPC_URL: '  inventory:6000  ',
         PAYMENTS_GRPC_URL: 'payments:6001',
         CORS_ORIGINS: ' https://davidk4leido5.github.io/ , http://localhost:3000 , https://davidk4leido5.github.io ',
+        PROMETHEUS_URL: '  http://prometheus.observability.svc.cluster.local:9090/  ',
       }),
     ).toEqual({
       port: 8080,
@@ -38,6 +40,7 @@ describe('loadConfig', () => {
       inventoryGrpcUrl: 'inventory:6000',
       paymentsGrpcUrl: 'payments:6001',
       corsOrigins: ['https://davidk4leido5.github.io', 'http://localhost:3000'],
+      prometheusUrl: 'http://prometheus.observability.svc.cluster.local:9090',
     });
   });
 
@@ -45,6 +48,18 @@ describe('loadConfig', () => {
     const config = loadConfig({ DATABASE_URL: DB, INVENTORY_GRPC_URL: '  ', PAYMENTS_GRPC_URL: '' });
     expect(config.inventoryGrpcUrl).toBe(DEFAULT_INVENTORY_GRPC_URL);
     expect(config.paymentsGrpcUrl).toBe(DEFAULT_PAYMENTS_GRPC_URL);
+  });
+
+  it('leaves PROMETHEUS_URL unset by default and normalizes configured values', () => {
+    expect(loadConfig({ DATABASE_URL: DB }).prometheusUrl).toBeNull();
+    expect(loadConfig({ DATABASE_URL: DB, PROMETHEUS_URL: '' }).prometheusUrl).toBeNull();
+    expect(loadConfig({ DATABASE_URL: DB, PROMETHEUS_URL: '   ' }).prometheusUrl).toBeNull();
+    expect(loadConfig({ DATABASE_URL: DB, PROMETHEUS_URL: 'http://prometheus:9090' }).prometheusUrl).toBe(
+      'http://prometheus:9090',
+    );
+    expect(loadConfig({ DATABASE_URL: DB, PROMETHEUS_URL: 'http://prometheus:9090///' }).prometheusUrl).toBe(
+      'http://prometheus:9090',
+    );
   });
 
   it('leaves CORS disabled for unset or blank CORS_ORIGINS and parses comma-separated origins', () => {

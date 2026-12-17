@@ -2,22 +2,23 @@
 
 A self-hosted ecommerce microservices showcase. The demo storefront brand is **Northstar Supply**. The repository targets both local Docker Desktop Kubernetes and AWS, with a GitHub Pages storefront, a self-hosted EC2/K3s + CAPI/CAPA workload cluster, and Amazon RDS PostgreSQL.
 
-Three NestJS microservices talk over gRPC, run behind Gateway API + NGINX Gateway Fabric, store data in Postgres (one database per service), autoscale pods with HPA (and, on AWS, add/remove EC2 workers with CAPI/CAPA and the open-source Cluster Autoscaler), and expose a Prometheus/Grafana dashboard built for a load-testing demo. The local phase is live-verified; the AWS phase is implemented as Terraform, CAPI/CAPA manifests, bootstrap scripts, and GitHub Actions, and is run step by step by you via [docs/aws-deployment.md](docs/aws-deployment.md).
+Three NestJS microservices talk over gRPC, run behind Gateway API + NGINX Gateway Fabric, store data in Postgres (one database per service), autoscale pods with HPA (and, on AWS, add/remove EC2 workers with CAPI/CAPA and the open-source Cluster Autoscaler), and are served by a React storefront plus a live React operations dashboard showing the infrastructure, metrics, logs and autoscaling events. Local monitoring is a trimmed Prometheus/Grafana stack; AWS uses a lightweight Prometheus on the platform node with the ops dashboard at `/ops` behind HAProxy basic auth. The local phase is live-verified; the AWS phase is implemented as Terraform, CAPI/CAPA manifests, bootstrap scripts, and GitHub Actions, and is run step by step by you via [docs/aws-deployment.md](docs/aws-deployment.md).
 
 ## Stack
 
 | Piece | Choice |
 |---|---|
 | Services | NestJS 12 (TypeScript), gRPC internal calls, REST gateway |
+| Frontend | React 19 + Vite 8 + TypeScript SPA (`apps/ecommerce-web`): Northstar Supply storefront + live `/ops` operations dashboard; built and deployed by GitHub Actions to GitHub Pages (storefront) and served by the gateway at `/ops/` (dashboard) |
 | Data | PostgreSQL 17 in-cluster, Drizzle ORM + migrations, one DB per service |
 | Orchestration | Docker Desktop Kubernetes (single node, `docker-desktop` context) |
 | Ingress | Gateway API v1.7.0 + NGINX Gateway Fabric 2.9.2 |
 | Scaling | Local: HPA (CPU) with metrics-server. AWS: one app pod per `t3.micro` micro VPS (required anti-affinity) in a dedicated pool per microservice, plus a `t3.small` platform node; HPA 1-2 pods for all three services; open-source Cluster Autoscaler scales the matching CAPI MachineDeployment (3 service micro VPS at baseline, up to 6; 4-7 workers total) |
-| Observability | kube-prometheus-stack (Prometheus + Grafana), provisioned dashboard, PodMonitor |
+| Observability | Local: kube-prometheus-stack (Prometheus + Grafana), provisioned dashboard, PodMonitor. AWS: lightweight Prometheus v3.17.0 on the platform node (app `/metrics`, 6 h / 350 MB retention) + gateway ops API (`/api/ops/overview`, `/metrics`, `/logs`) + live React `/ops` dashboard; logs stream from the Kubernetes pod-log API; no Loki or Grafana on AWS |
 | Load test | k6 |
 | Package manager | pnpm workspace (apps + packages) |
-| AWS target | GitHub Pages storefront, self-hosted HTTPS API on the manager (HAProxy + Let's Encrypt), EC2/K3s manager + CAPI/CAPA kubeadm workload cluster, RDS PostgreSQL |
-| Delivery | GitHub Actions (CI, GHCR images, GitHub Pages) |
+| AWS target | React storefront on GitHub Pages, live React ops dashboard at `/ops` behind HAProxy basic auth, lightweight Prometheus on the platform node, self-hosted HTTPS API on the manager (HAProxy + Let's Encrypt), EC2/K3s manager + CAPI/CAPA kubeadm workload cluster, RDS PostgreSQL |
+| Delivery | GitHub Actions (CI, GHCR images, GitHub Pages React build) |
 
 ## Architecture
 
@@ -37,7 +38,8 @@ gateway (http :3000) ----------------> gateway_db
 
 | Service | Folder | Protocol | Responsibility |
 |---|---|---|---|
-| gateway | `apps/ecommerce-gateway` | HTTP :3000 | Storefront UI, catalog, checkout orchestration, orders, metrics |
+| gateway | `apps/ecommerce-gateway` | HTTP :3000 | Serves the React SPA, catalog, checkout orchestration, orders, metrics, read-only `/api/ops/*` dashboard API |
+| web | `apps/ecommerce-web` | static SPA | React 19 + Vite storefront (Northstar Supply) and `/ops` operations dashboard |
 | inventory | `apps/ecommerce-inventory` | gRPC :50051, HTTP :3000 for health/metrics | Stock, atomic reservations, confirm/release |
 | payments | `apps/ecommerce-payments` | gRPC :50051, HTTP :3000 for health/metrics | Idempotent payments, mock + Stripe providers |
 | contracts | `packages/contracts` | proto + TS types + demo catalog | Shared gRPC contracts and seed catalog |
@@ -48,12 +50,13 @@ Checkout saga: create order -> reserve stock -> create payment -> confirm stock 
 
 The AWS path is implemented in this repo and run with CLI + Terraform, not the console. Visual map of the AWS components and connections: [docs/aws-infrastructure-map.png](docs/aws-infrastructure-map.png). Start with the step-by-step [AWS deployment guide](docs/aws-deployment.md); the component details live in [infra/aws/terraform/README.md](infra/aws/terraform/README.md), [infra/aws/capi/README.md](infra/aws/capi/README.md), and [infra/aws/addons/README.md](infra/aws/addons/README.md).
 
-- **Storefront:** GitHub Pages at `https://davidk4leido5.github.io/ecommerce-aws-gcp-azure/`, deployed by `.github/workflows/frontend-pages.yml`. The API base is configured with the `API_BASE_URL` repository variable (`terraform output -raw api_base_url`).
+- **Storefront (React):** `apps/ecommerce-web` (Vite + React 19 + TypeScript) is built and deployed to GitHub Pages at `https://davidk4leido5.github.io/ecommerce-aws-gcp-azure/` by `.github/workflows/frontend-pages.yml` (`pnpm --filter @ecommerce/web build`, then `scripts/build-pages.mjs`). The API base is configured with the `API_BASE_URL` repository variable (`terraform output -raw api_base_url`).
+- **Ops dashboard and observability (Option B):** the same React SPA includes `/ops`, served by the gateway at `https://$API_HOSTNAME/ops/` behind HAProxy basic auth. It reads `GET /api/ops/overview` (live nodes/VPS, pods, HPAs, deployments, events from the Kubernetes API plus metrics-server), `GET /api/ops/metrics` (fixed PromQL series for gateway/inventory/payments) and `GET /api/ops/logs` (live pod logs via the Kubernetes API). Lightweight Prometheus (`infra/aws/addons/prometheus.yaml`, installed by `install-addons.sh`) runs on the platform node and scrapes the app pods' `/metrics`; there is no Loki or Grafana on AWS. HAProxy basic auth protects `/ops*` and `/api/ops*` only; the bootstrap generates the credentials and `aws-up.sh` saves them to gitignored `infra/aws/generated/ops-basic-auth.txt` (username `ops`, 128-bit random password). Pages `/ops` redirects to the API origin `/ops/` because GitHub Pages cannot enforce server-side auth. See [docs/ops-api-contract.md](docs/ops-api-contract.md). Preview of the dashboard (scaled-out payments state, rendered from mocked API responses): [docs/ops-dashboard-preview.png](docs/ops-dashboard-preview.png) and [baseline](docs/ops-dashboard-baseline.png).
 - **Images:** `.github/workflows/images.yml` builds and pushes `ghcr.io/davidk4leido5/ecommerce-{gateway,inventory,payments}:latest` to GHCR (make the packages public, or provide a `read:packages` token).
 - **Infrastructure:** `infra/aws/terraform` creates the VPC, manager EC2/K3s, self-hosted HTTPS on the manager (HAProxy + Let's Encrypt/certbot, no CloudFront), RDS PostgreSQL, IAM, and optional AWS Budget. CAPA creates the workload cluster's EC2 instances plus one internal classic ELB for its kubeadm API server (required by CAPA; the public entry point remains the manager HAProxy on :443). `infra/aws/capi` + `infra/aws/scripts` create the CAPI/CAPA workload cluster, add-ons, RDS databases/users, and deploy the app. `infra/k8s/overlays/aws` is the AWS Kustomize overlay.
 - **Lifecycle:** `bash infra/aws/scripts/aws-down.sh` tears down the workload cluster, CAPA CloudFormation stack, and Terraform baseline to stop all charges; `bash infra/aws/scripts/aws-up.sh` recreates everything, redeploys the app, and updates the Pages `API_BASE_URL`. Both are resume-friendly and prompt before destructive or billable actions.
-- **Cost:** roughly USD 150-155/month on demand in `ap-southeast-1` for the baseline stack (manager `t4g.small` arm64, control plane `t3.small`, three `t3.micro` service micro VPS and one `t3.small` platform node, one internal classic ELB for the API server, EBS, RDS `db.t4g.micro`, public IPv4). Every service is capped at 2 replicas for now, so Cluster Autoscaler can add at most three more `t3.micro` service nodes (one each for gateway, inventory and payments; 3 -> 6 service micro VPS, 4 -> 7 workers total). Each extra micro VPS is roughly USD 14/month on demand while it exists (EC2 plus its 20 GB EBS volume and public IPv4) and is removed after demand drops; a full scale-out peaks near USD 190-195/month. All three EC2 instance types are Free Tier eligible. CAPA's Ubuntu 24.04 AMIs are x86_64 only, which is why workers and control plane use `t3.micro`/`t3.small` while the manager uses `t4g.small`. The optional `$100` AWS Budget is an alert only, not a hard cap; tear down when idle.
-- **Validation:** the AWS assets are statically validated (Terraform `fmt`/`validate`/mocked `test`, cloud-init and HAProxy container tests, kubeconform, Kustomize, ShellCheck, bash syntax) and were exercised end to end in a live AWS account on 2026-12-17: Terraform apply, manager bootstrap with Let's Encrypt TLS, CAPI/CAPA workload cluster (internal classic ELB, 1 control plane + 3 workers on the earlier shared `t3.small` layout), add-ons, RDS databases/users, app deployment, GitHub Pages storefront loading products from the self-hosted API in a headless browser, and an API checkout with a paid order. The `aws-down.sh` lifecycle script was run live on 2026-12-17 and the account verified clean (no EC2/EBS/EIP/RDS/ELB/CloudFormation/VPC/budget left). **Not yet exercised live:** `aws-up.sh` end to end, the current one-app-pod-per-VPS layout (`t3.micro` service pools with required anti-affinity, `t3.small` platform node, node labels/nodeSelectors, CoreDNS pinned to platform, payments HPA, HPA max 2 each, 4-7 workers) and the Cluster Autoscaler EC2 scale-out path; those are statically validated/mock-tested only and need a live run plus tuning.
+- **Cost:** roughly USD 150-155/month on demand in `ap-southeast-1` for the baseline stack (manager `t4g.small` arm64, control plane `t3.small`, three `t3.micro` service micro VPS and one `t3.small` platform node, one internal classic ELB for the API server, EBS, RDS `db.t4g.micro`, public IPv4). Prometheus and the ops dashboard add no EC2: Prometheus is a small pod on the existing platform node and the dashboard is served by the gateway. The platform node now carries NGF, CoreDNS, metrics-server and Prometheus in 2 GiB; watch memory under load. Every service is capped at 2 replicas for now, so Cluster Autoscaler can add at most three more `t3.micro` service nodes (one each for gateway, inventory and payments; 3 -> 6 service micro VPS, 4 -> 7 workers total). Each extra micro VPS is roughly USD 14/month on demand while it exists (EC2 plus its 20 GB EBS volume and public IPv4) and is removed after demand drops; a full scale-out peaks near USD 190-195/month. All three EC2 instance types are Free Tier eligible. CAPA's Ubuntu 24.04 AMIs are x86_64 only, which is why workers and control plane use `t3.micro`/`t3.small` while the manager uses `t4g.small`. The optional `$100` AWS Budget is an alert only, not a hard cap; tear down when idle.
+- **Validation:** the AWS assets are statically validated (Terraform `fmt`/`validate`/mocked `test`, cloud-init and HAProxy container tests, kubeconform, Kustomize, ShellCheck, bash syntax) and were exercised end to end in a live AWS account on 2026-12-17: Terraform apply, manager bootstrap with Let's Encrypt TLS, CAPI/CAPA workload cluster (internal classic ELB, 1 control plane + 3 workers on the earlier shared `t3.small` layout), add-ons, RDS databases/users, app deployment, GitHub Pages storefront loading products from the self-hosted API in a headless browser, and an API checkout with a paid order. The `aws-down.sh` lifecycle script was run live on 2026-12-17 and the account verified clean (no EC2/EBS/EIP/RDS/ELB/CloudFormation/VPC/budget left). **Not yet exercised live:** `aws-up.sh` end to end; the current one-app-pod-per-VPS layout (`t3.micro` service pools with required anti-affinity, `t3.small` platform node, node labels/nodeSelectors, CoreDNS pinned to platform, payments HPA, HPA max 2 each, 4-7 workers); the Cluster Autoscaler EC2 scale-out path; lightweight Prometheus scraping on AWS; the gateway `/api/ops/*` endpoints against a real cluster (in-cluster ServiceAccount HTTPS, metrics-server payloads, real Prometheus responses, pod-log streams); the React storefront and `/ops` dashboard behind HAProxy basic auth; and the React Pages workflow. All of those are statically validated, unit-tested and locally mocked only and need a live run plus tuning.
 
 ## Prerequisites
 
@@ -168,7 +171,8 @@ The PodMonitor lives in namespace `monitoring` so `pnpm local:down` does not rem
 .github/
   workflows/                 CI, GHCR image publishing, GitHub Pages deployment
 apps/
-  ecommerce-gateway/     HTTP API + storefront (public/) + checkout saga + tests
+  ecommerce-gateway/     HTTP API + checkout saga + ops API + tests
+  ecommerce-web/         React 19 + Vite storefront + /ops dashboard + Pages artifact source
   ecommerce-inventory/   gRPC inventory service + Postgres schema/migrations + tests
   ecommerce-payments/    gRPC payments service + providers + Postgres schema/migrations + tests
 packages/
@@ -177,7 +181,7 @@ infra/
   docker/Dockerfile.service   shared multi-stage image builder
   k8s/base/                   app deployments, services, HPAs, Gateway/HTTPRoute, migration Jobs
   k8s/overlays/local/         local Postgres, secrets, migration init-wait patch
-  k8s/overlays/aws/           AWS overlay: GHCR images, CORS for Pages, RDS secrets, no Postgres
+  k8s/overlays/aws/           AWS overlay: GHCR images, CORS for Pages, RDS secrets, one-pod-per-VPS placement, ops RBAC, no Postgres
   scripts/                    local lifecycle scripts (PowerShell 5.1)
   observability/              kube-prometheus-stack values, PodMonitor, dashboard JSON, install script
   load/                       k6 load script and run wrapper
@@ -185,11 +189,13 @@ infra/
   aws/terraform/              AWS VPC, manager EC2/K3s + HAProxy/certbot TLS, RDS, IAM, budget, HAProxy sync
   aws/capi/                   CAPI/CAPA workload cluster templates, add-ons, version notes
   aws/scripts/                CAPI bootstrap, RDS init, app deployment, and aws-down.sh/aws-up.sh lifecycle scripts
-  aws/addons/                 NGF/metrics-server values and Cluster Autoscaler (CAPI provider, installed by default)
+  aws/addons/                 NGF/metrics-server values, lightweight Prometheus, Cluster Autoscaler (installed by default)
 scripts/
-  build-pages.mjs            GitHub Pages artifact builder (copies storefront, writes config.js)
+  build-pages.mjs            GitHub Pages artifact builder (copies the React dist, writes config.js, emits 404 redirect)
 docs/
   aws-deployment.md           AWS step-by-step runbook
+  ops-api-contract.md         /api/ops/* contract used by the React dashboard
+  aws-infrastructure-map.png  infrastructure connections map (HTML source alongside)
   qa-report.md                local independent verification report
 ```
 
@@ -199,14 +205,18 @@ Via the Gateway API port-forward (`http://localhost:8080`):
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/` | Northstar Supply storefront |
+| GET | `/` | Northstar Supply React storefront (also served from GitHub Pages) |
+| GET | `/ops` | React ops dashboard; on AWS served by the gateway behind HAProxy basic auth |
+| GET | `/api/ops/overview` | Read-only snapshot: nodes/VPS pools, pods, HPAs, deployments, recent events (Basic Auth on AWS) |
+| GET | `/api/ops/metrics?window=15` | Fixed PromQL series from Prometheus: gateway/inventory/payments RPS, error %, gateway p95 (Basic Auth on AWS) |
+| GET | `/api/ops/logs?service=gateway&lines=120` | Recent pod logs for gateway, inventory or payments, streamed from the Kubernetes API (Basic Auth on AWS) |
 | GET | `/api/products` | 10 seeded products merged with live stock |
 | POST | `/api/checkout` | `{ items: [{ productId, quantity }], customerEmail?, idempotencyKey? }` |
 | GET | `/api/orders/:id` | Order receipt |
 | GET | `/healthz` | Gateway health |
 | GET | `/metrics` | Prometheus metrics |
 
-Checkout responses: `201` paid order, `200` idempotent replay, `400` validation/product not found, `402` payment declined, `409` insufficient stock, `5xx` downstream errors. See `apps/ecommerce-gateway/README.md` for full saga/edge-case behavior.
+Checkout responses: `201` paid order, `200` idempotent replay, `400` validation/product not found, `402` payment declined, `409` insufficient stock, `5xx` downstream errors. `/api/ops/*` responses are documented in [docs/ops-api-contract.md](docs/ops-api-contract.md); on AWS, HAProxy requires HTTP Basic Auth for `/ops*` and `/api/ops*`, while storefront routes stay public. See `apps/ecommerce-gateway/README.md` for full saga/edge-case behavior.
 
 ## Design notes and current limits
 
@@ -215,11 +225,12 @@ Checkout responses: `201` paid order, `200` idempotent replay, `400` validation/
 - Local Kubernetes is a single Docker Desktop node. HPA pod autoscaling is real and tested here. AWS adds a self-hosted CAPI/CAPA workload cluster, RDS PostgreSQL, and the open-source Cluster Autoscaler (installed by default on the manager) so EC2 worker nodes can scale out when pods go `Pending`; node scale-out still needs its first live verification. See [docs/aws-deployment.md](docs/aws-deployment.md).
 - NGF uses an `UpstreamSettingsPolicy` for the gateway Service (`maxFails: 0` passive health check plus upstream keepalive), and the gateway Node HTTP server timeouts are aligned with it. This prevents a transient upstream reset from marking every gateway endpoint unavailable under load; see `infra/k8s/base/upstream-settings-policy.yaml` and the load notes in [docs/qa-report.md](docs/qa-report.md).
 - The Grafana gateway 5xx panel reflects errors emitted by the gateway itself. Edge-level 502s generated by NGF when no upstream is reachable are visible in NGF logs and k6 client metrics, not in gateway `/metrics`.
-- The Prometheus/Grafana stack is trimmed for Docker Desktop (12h retention, emptyDir, Alertmanager disabled, local admin/admin credentials). It is a demo setup, not production monitoring.
+- The local Prometheus/Grafana stack is trimmed for Docker Desktop (12h retention, emptyDir, Alertmanager disabled, local admin/admin credentials). It is a demo setup, not production monitoring. On AWS, Prometheus is a single lightweight pod on the platform node (6 h / 350 MB retention, emptyDir) and logs are read live from the Kubernetes pod-log API, so there is no historical log store, no alerting rules and no Grafana UI on AWS; the React `/ops` dashboard is the UI. The ops API uses the ecommerce default ServiceAccount with a read-only ClusterRole (nodes, pods, pods/log, events, metrics-server, HPAs, deployments); logs may contain customer emails/order details, so `/ops*` and `/api/ops*` must stay behind basic auth (HAProxy, on AWS). The gateway access log is sampled (about 5 lines/second plus all 5xx) and never logs request bodies or query strings.
+- The platform node is a single `t3.small` (2 vCPU, 2 GiB) running NGF data plane, NGF controller, CoreDNS, metrics-server and Prometheus; it is the only ingress/DNS/metrics/observability node. Watch its memory during the first live load test and trim Prometheus retention or limits if it gets tight.
 - Local Postgres runs in-cluster with a 1 GiB PVC and demo credentials; the AWS overlay uses Amazon RDS PostgreSQL with per-service databases and Secrets Manager-managed master credentials.
 - `demo` data (orders placed during QA/demo runs) persists in local Postgres until the namespace/PVC is removed (`pnpm local:down` deletes the namespace, including its PVC).
 
 ## Cloud roadmap
 
-- **AWS (implemented):** Terraform baseline, self-hosted manager K3s + CAPI/CAPA workload cluster, self-hosted HTTPS API on the manager (HAProxy + Let's Encrypt, no CloudFront), RDS PostgreSQL, GitHub Pages storefront, GHCR images, and one-command lifecycle scripts. Start with [docs/aws-deployment.md](docs/aws-deployment.md).
+- **AWS (implemented):** Terraform baseline, self-hosted manager K3s + CAPI/CAPA workload cluster, self-hosted HTTPS API on the manager (HAProxy + Let's Encrypt, no CloudFront), RDS PostgreSQL, React storefront on GitHub Pages, live React ops dashboard at `/ops` behind HAProxy basic auth, lightweight Prometheus, GHCR images, and one-command lifecycle scripts. Start with [docs/aws-deployment.md](docs/aws-deployment.md).
 - **GCP and Azure:** planned next; the repo name reflects the multi-cloud goal. The service images, Kustomize base, Gateway API resources, HPA settings, Prometheus/Grafana stack, and storefront workflow are designed to be reused.

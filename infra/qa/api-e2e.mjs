@@ -103,12 +103,18 @@ async function main() {
   const health = await call('GET', '/healthz');
   check('GET /healthz 200 {status:ok,service:gateway}', health.status === 200 && health.json?.status === 'ok' && health.json?.service === 'gateway', health.json);
   const index = await call('GET', '/');
-  check('GET / returns full storefront HTML', index.status === 200 && index.text.length > 20000 && /<title>[^<]*Northstar Supply/i.test(index.text) && index.text.includes('Northstar Supply'), { status: index.status, bytes: index.text.length, contentType: index.headers.get('content-type') });
-  check('storefront is not the 143-byte placeholder', index.text.length > 20000, { bytes: index.text.length });
-  const css = await call('GET', '/styles.css');
-  const js = await call('GET', '/app.js');
-  check('GET /styles.css 200 css', css.status === 200 && /text\/css/.test(css.headers.get('content-type') || '') && css.text.length > 1000, { status: css.status, bytes: css.text.length });
-  check('GET /app.js 200 javascript', js.status === 200 && /javascript/.test(js.headers.get('content-type') || '') && js.text.length > 1000, { status: js.status, bytes: js.text.length });
+  check('GET / returns the React storefront HTML', index.status === 200 && /<title>[^<]*Northstar Supply/i.test(index.text) && /<div id="root">/.test(index.text) && index.text.includes('./config.js'), { status: index.status, bytes: index.text.length, contentType: index.headers.get('content-type') });
+  const jsPath = (index.text.match(/(?:src|href)="(?:\.\/)?(assets\/[^"]+\.js)"/) || [])[1];
+  const cssPath = (index.text.match(/(?:src|href)="(?:\.\/)?(assets\/[^"]+\.css)"/) || [])[1];
+  check('React entry references built assets', Boolean(jsPath && cssPath), { jsPath, cssPath });
+  if (jsPath && cssPath) {
+    const css = await call('GET', '/' + cssPath);
+    const js = await call('GET', '/' + jsPath);
+    check('GET built CSS 200 css', css.status === 200 && /text\/css/.test(css.headers.get('content-type') || '') && css.text.length > 1000, { status: css.status, bytes: css.text.length });
+    check('GET built JS 200 javascript', js.status === 200 && /javascript/.test(js.headers.get('content-type') || '') && js.text.length > 1000, { status: js.status, bytes: js.text.length });
+  }
+  const ops = await call('GET', '/ops/');
+  check('GET /ops/ returns dashboard HTML', ops.status === 200 && /<div id="root">/.test(ops.text) && ops.text.includes('./config.js'), { status: ops.status, bytes: ops.text.length });
   const metrics = await call('GET', '/metrics');
   check('GET /metrics exposes gateway metrics', metrics.status === 200 && metrics.text.includes('ecommerce_http_requests_total') && metrics.text.includes('ecommerce_checkout_total'), { status: metrics.status, bytes: metrics.text.length });
 

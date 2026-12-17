@@ -366,7 +366,7 @@ variable "acme_email" {
 }
 
 variable "github_pages_origin" {
-  description = "Origin of the static storefront on GitHub Pages (scheme + host, no trailing slash). Exported as GITHUB_PAGES_ORIGIN and intended for the gateway CORS_ORIGINS; the Pages site calls the API at API_BASE_URL."
+  description = "Origin of the React storefront on GitHub Pages (scheme + host, no trailing slash). Exported as GITHUB_PAGES_ORIGIN and intended for the gateway CORS_ORIGINS; the Pages site calls the API at API_BASE_URL."
   type        = string
   default     = "https://davidk4leido5.github.io"
 

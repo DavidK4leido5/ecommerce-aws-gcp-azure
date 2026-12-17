@@ -9,6 +9,10 @@
 #   :6443 -> control-plane InternalIP:6443  (TCP/TLS passthrough, TLS-handshake health)
 #   :443  -> all machines InternalIP:30080  (HTTPS terminated at HAProxy with
 #            /etc/haproxy/certs/api.pem; HTTP backend, TCP connect health)
+#            /ops* and /api/ops* require HTTP Basic Auth (userlist ops_users);
+#            credentials come from /etc/haproxy/ops-basic-auth.env (root-only
+#            0600, generated once by the bootstrap) and are substituted with
+#            envsubst. The rendered config is root-only 0600 as well.
 #   :80   -> ACME HTTP-01 webroot + 301 redirect to HTTPS (static rules in the template)
 # Zero backends is a valid state (bootstrap): HAProxy still serves valid TLS on
 # :443 (self-signed until certbot issues, Let's Encrypt afterwards) and returns
@@ -37,6 +41,38 @@ LOCK_FILE="${LOCK_FILE:-/run/haproxy-sync.lock}"
 export KUBECONFIG
 
 log() { printf '[haproxy-sync] %s %s\n' "$(date -Is)" "$*"; }
+
+# Ops dashboard basic auth (root-only 0600, generated once by bootstrap). Fail
+# closed when the file or its values are missing/invalid: never render an empty
+# userlist. Passwords are restricted to URL-safe characters so they are safe to
+# substitute into the single-quoted HAProxy userlist entry.
+OPS_AUTH_ENV_FILE="${OPS_AUTH_ENV_FILE:-/etc/haproxy/ops-basic-auth.env}"
+if [ ! -r "$OPS_AUTH_ENV_FILE" ]; then
+  log "ERROR: missing readable ops basic-auth env file: $OPS_AUTH_ENV_FILE (run /usr/local/sbin/ecommerce-manager-bootstrap.sh to generate it)"
+  exit 1
+fi
+# Reject anything other than comments and the two URL-safe credential assignments
+# before sourcing the file.
+if grep -Eqv '^(#.*|OPS_AUTH_USER=[A-Za-z0-9._-]{1,32}|OPS_AUTH_PASSWORD=[A-Za-z0-9_-]{16,128})?$' "$OPS_AUTH_ENV_FILE"; then
+  log "ERROR: $OPS_AUTH_ENV_FILE contains unexpected content (expected only comments and OPS_AUTH_USER / OPS_AUTH_PASSWORD assignments)"
+  exit 1
+fi
+# shellcheck disable=SC1090
+if ! . "$OPS_AUTH_ENV_FILE"; then
+  log "ERROR: failed to source ops basic-auth env file: $OPS_AUTH_ENV_FILE"
+  exit 1
+fi
+OPS_AUTH_USER="${OPS_AUTH_USER:-}"
+OPS_AUTH_PASSWORD="${OPS_AUTH_PASSWORD:-}"
+if ! [[ "$OPS_AUTH_USER" =~ ^[A-Za-z0-9._-]{1,32}$ ]]; then
+  log "ERROR: OPS_AUTH_USER in $OPS_AUTH_ENV_FILE is missing or invalid (allowed: letters, digits, dot, underscore, hyphen; 1-32 chars)"
+  exit 1
+fi
+if ! [[ "$OPS_AUTH_PASSWORD" =~ ^[A-Za-z0-9_-]{16,128}$ ]]; then
+  log "ERROR: OPS_AUTH_PASSWORD in $OPS_AUTH_ENV_FILE is missing or invalid (expected 16-128 URL-safe characters)"
+  exit 1
+fi
+export OPS_AUTH_USER OPS_AUTH_PASSWORD
 
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
@@ -101,6 +137,17 @@ done <<< "$entries"
 [ -n "$api_servers" ] || api_servers="    # no control-plane machines yet; waiting for CAPI"$'\n'
 [ -n "$web_servers" ] || web_servers="    # no workload machines yet; waiting for CAPI"$'\n'
 
+# Substitute only the two ops auth placeholders; the __API_SERVERS__ /
+# __WEB_SERVERS__ placeholders are handled by the line loop below.
+if ! command -v envsubst >/dev/null 2>&1; then
+  log "ERROR: envsubst not found (install gettext-base); cannot render ops basic-auth credentials"
+  exit 1
+fi
+if ! templated="$(envsubst '${OPS_AUTH_USER} ${OPS_AUTH_PASSWORD}' < "$HAPROXY_TEMPLATE")"; then
+  log "ERROR: envsubst failed while rendering $HAPROXY_TEMPLATE"
+  exit 1
+fi
+
 rendered=""
 while IFS= read -r line || [ -n "$line" ]; do
   case "$line" in
@@ -108,7 +155,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     *'__WEB_SERVERS__'*) rendered+="${web_servers}" ;;
     *) rendered+="${line}"$'\n' ;;
   esac
-done < "$HAPROXY_TEMPLATE"
+done <<< "$templated"
 
 tmp="$(mktemp "${HAPROXY_CONFIG}.sync.XXXXXX")"
 cleanup() {
@@ -120,11 +167,13 @@ trap cleanup EXIT
 
 printf '%s' "$rendered" > "$tmp"
 chown root:root "$tmp" 2>/dev/null || true
-chmod 0644 "$tmp"
+# The rendered config embeds the plaintext ops password (userlist ops_users): keep
+# it root-only. HAProxy starts as root, reads the config, then drops privileges.
+chmod 0600 "$tmp"
 
 if ! check_out="$("$HAPROXY_BIN" -c -f "$tmp" 2>&1)"; then
   log "rendered config FAILED haproxy -c; keeping current config:"
-  printf '%s\n' "$check_out" >&2
+  printf '%s\n' "${check_out//$OPS_AUTH_PASSWORD/[REDACTED]}" >&2
   exit 1
 fi
 

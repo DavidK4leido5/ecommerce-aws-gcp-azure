@@ -13,6 +13,8 @@ export interface GatewayConfig {
   paymentsGrpcUrl: string;
   /** Browser origins allowed to call the API cross-origin; empty = same-origin only. */
   corsOrigins: string[];
+  /** Prometheus base URL for read-only ops metrics; null when PROMETHEUS_URL is unset. */
+  prometheusUrl: string | null;
 }
 
 export function requireDatabaseUrl(env: NodeJS.ProcessEnv = process.env): string {
@@ -36,6 +38,12 @@ function parsePort(raw: string | undefined): number {
   return port;
 }
 
+function parsePrometheusUrl(raw: string | undefined): string | null {
+  const value = raw?.trim();
+  if (!value) return null;
+  return value.replace(/\/+$/, '');
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
   return {
     port: parsePort(env.PORT),
@@ -43,5 +51,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     inventoryGrpcUrl: env.INVENTORY_GRPC_URL?.trim() || DEFAULT_INVENTORY_GRPC_URL,
     paymentsGrpcUrl: env.PAYMENTS_GRPC_URL?.trim() || DEFAULT_PAYMENTS_GRPC_URL,
     corsOrigins: parseCorsOrigins(env.CORS_ORIGINS),
+    prometheusUrl: parsePrometheusUrl(env.PROMETHEUS_URL),
   };
 }

@@ -11,6 +11,10 @@
 #   :6443 TCP passthrough -> CAPI control-plane machines :6443 (workload
 #         kube-apiserver; TLS is terminated by the workload cluster).
 #
+#   Basic auth: /ops* and /api/ops* on :443 require HTTP Basic Auth (userlist
+#         ops_users, rendered from /etc/haproxy/ops-basic-auth.env). The
+#         storefront and the other /api/* routes stay public.
+#
 # /etc/haproxy/certs/api.pem must exist before HAProxy starts. The manager
 # bootstrap installs a temporary self-signed bundle; certbot's deploy hook
 # replaces it with the Let's Encrypt fullchain + private key and reloads HAProxy.
@@ -38,6 +42,15 @@ defaults
     timeout client 60s
     timeout server 60s
     timeout check 5s
+
+# --- Ops dashboard basic auth ----------------------------------------------------
+# Credentials are generated once by the manager bootstrap into
+# /etc/haproxy/ops-basic-auth.env (root-only 0600) and substituted by
+# haproxy-sync.sh from OPS_AUTH_USER / OPS_AUTH_PASSWORD. The rendered
+# /etc/haproxy/haproxy.cfg is root-only 0600 as well: a userlist entry holds
+# the plaintext password. Only /ops* and /api/ops* are protected.
+userlist ops_users
+    user ${OPS_AUTH_USER} insecure-password '${OPS_AUTH_PASSWORD}'
 
 # --- HTTP :80: ACME HTTP-01 challenge + redirect to HTTPS ------------------------
 frontend workload-http
@@ -70,6 +83,12 @@ frontend workload-https
     timeout http-request 30s
     timeout http-keep-alive 60s
     http-request set-header X-Forwarded-Proto https
+    # Basic auth for the ops dashboard and ops API only: /ops, /ops/assets,
+    # /ops/*, /api/ops and /api/ops/* are protected. /, /api/products,
+    # /api/checkout, /api/orders, /healthz and /metrics remain public.
+    acl ops_path path_beg /ops /api/ops
+    acl ops_auth_ok http_auth(ops_users)
+    http-request auth realm "Northstar Ops" if ops_path !ops_auth_ok
     default_backend workload-http-backend
 
 # --- Workload API :6443: TCP passthrough for kube-apiserver ----------------------

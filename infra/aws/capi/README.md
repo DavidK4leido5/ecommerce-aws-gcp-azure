@@ -18,7 +18,7 @@ instance profile; no access keys are needed.
 
 ```
 GitHub Actions (images.yml) --push--> GHCR ghcr.io/davidk4leido5/ecommerce-{gateway,inventory,payments}:latest
-GitHub Actions (pages) ------------> GitHub Pages storefront (origin GITHUB_PAGES_ORIGIN)
+GitHub Actions (pages) ------------> GitHub Pages React storefront (origin GITHUB_PAGES_ORIGIN; /ops links/redirects to API origin /ops/ behind HAProxy basic auth)
 
 Browser -> https://API_HOSTNAME  (API_BASE_URL, e.g. https://api.49-148-35-181.sslip.io)
              |  public DNS: sslip.io default resolves to MANAGER_PUBLIC_IP;
@@ -44,12 +44,15 @@ Workload cluster "ecommerce-workload" (K8s v1.35.7, kubeadm on CAPA Ubuntu 24.04
       gateway-md    1-2  t3.micro (2 vCPU, 1 GiB)  label ecommerce.microservice=gateway    gateway pods + migrate-gateway
       inventory-md  1-2  t3.micro                  label ecommerce.microservice=inventory  inventory pods + migrate-inventory
       payments-md   1-2  t3.micro                  label ecommerce.microservice=payments   payments pods + migrate-payments
-      platform-md   1-1  t3.small (2 vCPU, 2 GiB)  label ecommerce.microservice=platform   NGF controller/data plane, cert-generator, CoreDNS, metrics-server
+      platform-md   1-1  t3.small (2 vCPU, 2 GiB)  label ecommerce.microservice=platform   NGF controller/data plane, cert-generator, CoreDNS, metrics-server, Prometheus
     (t3.micro/t3.small are x86_64 and Free Tier eligible; CAPA publishes Ubuntu 24.04 AMIs for x86_64 only. No swap: kubelet uses failSwapOn=true.)
-    (App Deployments/Jobs use nodeSelector ecommerce.microservice=<pool>; a required podAntiAffinity per service keeps one app pod per VPS; platform add-ons are pinned in infra/aws/addons/*-values.yaml and CoreDNS is pinned by install-addons.sh.)
+    (App Deployments/Jobs use nodeSelector ecommerce.microservice=<pool>; a required podAntiAffinity per service keeps one app pod per VPS; platform add-ons are pinned in infra/aws/addons/*-values.yaml, CoreDNS is pinned by install-addons.sh, and lightweight Prometheus is applied there too.)
   - add-ons: Calico v3.33.1 CNI, AWS CCM v1.35.3 (CRS), Gateway API v1.7.0,
              NGF 2.9.2 (HTTP NodePort 30080, no TLS on the Gateway),
-             metrics-server chart 3.14.0, Cluster Autoscaler v1.35.3 (open-source, on the manager)
+             metrics-server chart 3.14.0, lightweight Prometheus v3.17.0 (platform node),
+             Cluster Autoscaler v1.35.3 (open-source, on the manager)
+   - gateway ops API: /api/ops/{overview,metrics,logs} (read-only RBAC; HAProxy basic auth on AWS)
+   - React SPA (apps/ecommerce-web) at / (storefront) and /ops/ (dashboard behind HAProxy basic auth)
   - namespace ecommerce: gateway/inventory/payments Deployments + HPAs + migration Jobs + Gateway/HTTPRoute
              |
              v  TLS sslmode=no-verify (5432, from workload SG)
@@ -87,6 +90,7 @@ Encrypt certificate; HAProxy proxies plain HTTP to NGF on the workload nodes.
 | NGINX Gateway Fabric | chart **2.9.2** | Same version as the local stack. Data-plane Service forced to NodePort 30080 with `externalTrafficPolicy: Cluster`; Gateway stays HTTP-only behind HAProxy :443. |
 | API TLS / ACME | **certbot** (Ubuntu package) + Let's Encrypt | Manager bootstrap owns issuance/renewal; HAProxy :443 serves the LE certificate for `API_HOSTNAME`; :80 serves ACME HTTP-01 and redirects to HTTPS. Owned by Terraform/cloud-init, not by these scripts. |
 | metrics-server | chart **3.14.0** | Same version as local; `--kubelet-insecure-tls` because kubeadm kubelet serving certs are self-signed (HPA needs metrics). |
+| Prometheus | **v3.17.0** | Lightweight single pod from `infra/aws/addons/prometheus.yaml`, pinned to `platform-md` in namespace `observability`; scrapes only app pods (`metrics=enabled`, port `http`, `/metrics`, 15s), 6 h / 350 MB retention. Used by the gateway `/api/ops/metrics` endpoint. No Loki or Grafana on AWS. |
 | Cluster Autoscaler | **v1.35.3** | Open-source `kubernetes/autoscaler` (Apache-2.0, not an AWS-managed service), run on the manager; scales the dedicated CAPI MachineDeployment pools (gateway-md 1-2, inventory-md 1-2, payments-md 1-2, platform-md 1-1): 3 -> 6 service `t3.micro` workers plus one `t3.small` platform node. One app pod per VPS is enforced by required podAntiAffinity, so a 2nd replica is Pending until CA adds a node. MachineDeployments carry `capacity.cluster-autoscaler.kubernetes.io/{cpu,memory,labels}` annotations so the CAPI provider's template nodes match each pod's nodeSelector. Installed by default via `install-addons.sh`; opt out with `--without-cluster-autoscaler`. |
 
 ## Why AWS CCM / providerID is required
@@ -311,7 +315,10 @@ Cluster Autoscaler is installed by default in step 3 (open-source `kubernetes/au
    with providerIDs, applies Gateway API v1.7.0 CRDs, installs NGF chart 2.9.2 with
    `infra/aws/addons/ngf-values.yaml` (NodePort 30080, externalTrafficPolicy Cluster),
    verifies `GatewayClass nginx` Accepted, installs metrics-server chart 3.14.0 with
-   `--kubelet-insecure-tls` and waits for `kubectl top nodes`.
+   `--kubelet-insecure-tls`, waits for `kubectl top nodes`, then applies
+   `infra/aws/addons/prometheus.yaml` (namespace `observability`, pinned to `platform`,
+   scrapes app `/metrics`) and waits for its rollout. CoreDNS is pinned to `platform`
+   right after nodes become Ready.
    The NGF data-plane Deployment/Service `ecommerce-gateway-nginx` is created only after
    the Gateway is applied in step 5.
 4. **init-rds.sh** - reads the RDS master secret from Secrets Manager, connects to
@@ -574,14 +581,15 @@ infra/aws/scripts/
   lib.sh                         env loading, logging, wait helpers
   install-capi-tools.sh          clusterctl v1.15.0 + clusterawsadm v2.13.1, IAM bootstrap, clusterctl init
   apply-cluster.sh               apply manifests + wait for workload kubeconfig
-  install-addons.sh              Calico, CCM/nodes wait, Gateway API, NGF, metrics-server, CA (default; opt-out flag)
+  install-addons.sh              Calico, CCM/nodes wait, CoreDNS pin, Gateway API, NGF, metrics-server, Prometheus, CA (default; opt-out flag)
   install-cluster-autoscaler.sh  Cluster Autoscaler on the manager (installed by default; standalone reinstall)
   init-rds.sh                    RDS DBs/users + ecommerce DB Secrets
   deploy-app.sh                  AWS overlay deploy, migrations, direct-HTTPS API verification
 infra/aws/addons/
   ngf-values.yaml                NGF 2.9.2 Helm values (NodePort 30080, externalTrafficPolicy Cluster)
   metrics-server-values.yaml     metrics-server chart 3.14.0 args (--kubelet-insecure-tls)
-  cluster-autoscaler.yaml        Cluster Autoscaler (CAPI provider) on the manager cluster
+  prometheus.yaml                Prometheus v3.17.0 on platform: RBAC, scrape config, Deployment, Service
+  cluster-autoscaler.yaml        Cluster Autoscaler manifest (CAPI provider; deployed on the manager)
 infra/k8s/overlays/aws/
   kustomization.yaml             AWS overlay over ../../base (GHCR images, CORS, Always pull)
 infra/aws/generated/             gitignored: aws-outputs.env, kubeconfigs, RDS app creds, addon cache

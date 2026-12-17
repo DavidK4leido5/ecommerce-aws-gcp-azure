@@ -28,6 +28,7 @@ CERT_FILE="${HAPROXY_CERT_FILE:-${CERT_DIR}/api.pem}"
 ACME_WEBROOT="${ACME_WEBROOT:-/var/www/certbot}"
 LE_LINEAGE="/etc/letsencrypt/live/${API_HOSTNAME}"
 DEPLOY_HOOK="/etc/letsencrypt/renewal-hooks/deploy/haproxy-api-cert.sh"
+OPS_AUTH_ENV_FILE="${OPS_AUTH_ENV_FILE:-/etc/haproxy/ops-basic-auth.env}"
 
 get_imds() {
   local token value
@@ -36,6 +37,68 @@ get_imds() {
     value="$(curl -fsS --max-time 3 -H "X-aws-ec2-metadata-token: $token" "http://169.254.169.254/latest/meta-data/$1" 2>/dev/null || true)"
   fi
   printf '%s' "${value:-}"
+}
+
+# --- Ops dashboard basic-auth credentials (HAProxy /ops* + /api/ops*) -----------
+# Generated once into a root-only 0600 file and reused on bootstrap reruns. The
+# password is never logged. haproxy-sync.sh sources this file and renders the
+# userlist entry into /etc/haproxy/haproxy.cfg (also root-only 0600).
+ensure_ops_basic_auth() {
+  local existing=0 user="" password="" tmp=""
+  if [ -r "$OPS_AUTH_ENV_FILE" ]; then
+    if grep -Eqv '^(#.*|OPS_AUTH_USER=[A-Za-z0-9._-]{1,32}|OPS_AUTH_PASSWORD=[A-Za-z0-9_-]{16,128})?$' "$OPS_AUTH_ENV_FILE"; then
+      log "ERROR: $OPS_AUTH_ENV_FILE contains unexpected content; fix it or delete it to regenerate"
+      exit 1
+    fi
+    # shellcheck disable=SC1090
+    if ! . "$OPS_AUTH_ENV_FILE"; then
+      log "ERROR: failed to source $OPS_AUTH_ENV_FILE; fix it or delete it to regenerate"
+      exit 1
+    fi
+    user="${OPS_AUTH_USER:-}"
+    password="${OPS_AUTH_PASSWORD:-}"
+  fi
+  if [ -n "$user" ] && ! [[ "$user" =~ ^[A-Za-z0-9._-]{1,32}$ ]]; then
+    log "ERROR: OPS_AUTH_USER in $OPS_AUTH_ENV_FILE is invalid (allowed: letters, digits, dot, underscore, hyphen; 1-32 chars)"
+    exit 1
+  fi
+  if [ -z "$user" ]; then user="ops"; fi
+  if [ -n "$password" ] && ! [[ "$password" =~ ^[A-Za-z0-9_-]{16,128}$ ]]; then
+    log "ERROR: OPS_AUTH_PASSWORD in $OPS_AUTH_ENV_FILE is invalid (expected 16-128 URL-safe characters); delete the file to regenerate"
+    exit 1
+  fi
+  if [ -r "$OPS_AUTH_ENV_FILE" ] \
+    && grep -Fqx "OPS_AUTH_USER=${user}" "$OPS_AUTH_ENV_FILE" \
+    && grep -Fqx "OPS_AUTH_PASSWORD=${password}" "$OPS_AUTH_ENV_FILE"; then
+    existing=1
+  fi
+  if [ "$existing" -eq 1 ]; then
+    log "reusing existing ops basic-auth credentials in $OPS_AUTH_ENV_FILE (user: $user)"
+  else
+    if [ -z "$password" ]; then
+      if command -v openssl >/dev/null 2>&1; then
+        password="$(openssl rand -hex 16)"
+      else
+        password="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+      fi
+    fi
+    install -d -m 0755 "$(dirname "$OPS_AUTH_ENV_FILE")"
+    tmp="$(mktemp "${OPS_AUTH_ENV_FILE}.tmp.XXXXXX")"
+    {
+      printf '# Ops dashboard HTTP Basic Auth for HAProxy (/ops* and /api/ops* only).\n'
+      printf '# Generated once by ecommerce-manager-bootstrap.sh and reused on reruns.\n'
+      printf '# Root-only (0600): the password is embedded in /etc/haproxy/haproxy.cfg.\n'
+      printf 'OPS_AUTH_USER=%s\n' "$user"
+      printf 'OPS_AUTH_PASSWORD=%s\n' "$password"
+    } > "$tmp"
+    chmod 0600 "$tmp"
+    chown root:root "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$OPS_AUTH_ENV_FILE"
+    log "generated ops basic-auth credentials in $OPS_AUTH_ENV_FILE (user: $user; mode 0600)"
+  fi
+  chown root:root "$OPS_AUTH_ENV_FILE" 2>/dev/null || true
+  chmod 0600 "$OPS_AUTH_ENV_FILE"
+  export OPS_AUTH_USER="$user" OPS_AUTH_PASSWORD="$password"
 }
 
 # --- 1. Private IP, split-horizon /etc/hosts, EIP on loopback --------------------
@@ -55,7 +118,7 @@ fi
 # Add the EIP to loopback now; eip-loopback.service repeats this on every boot.
 # This also lets the manager reach https://$API_HOSTNAME locally (sslip.io resolves
 # to the EIP, which is local) and lets CAPI controller pods reach the EIP:6443 endpoint.
-if ! ip -4 addr show dev lo | grep -q "inet ${MANAGER_PUBLIC_IP}/32"; then
+if ! grep -q "inet ${MANAGER_PUBLIC_IP}/32" <<< "$(ip -4 addr show dev lo)"; then
   ip addr add "${MANAGER_PUBLIC_IP}/32" dev lo || true
 fi
 systemctl daemon-reload
@@ -82,7 +145,7 @@ fi
 # --- 1b. Swap for the 2 GB manager (K3s + CAPI/CAPA controllers) -----------------
 # The default manager is t4g.small (2 GB, Free Tier eligible). A 2 GB swapfile
 # keeps the K3s API and CAPI controllers comfortable; it also works on t4g.medium.
-if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/swapfile'; then
+if ! grep -qx '/swapfile' <<< "$(swapon --show=NAME --noheadings 2>/dev/null || true)"; then
   if [ ! -f /swapfile ]; then
     log "creating 2G swapfile /swapfile"
     fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
@@ -98,6 +161,9 @@ sysctl -q vm.swappiness=20 2>/dev/null || true
 install -d -m 0700 "$CERT_DIR"
 install -d -m 0755 "$ACME_WEBROOT" "${ACME_WEBROOT}/.well-known/acme-challenge"
 install -d -m 0755 /run/haproxy
+
+# Ops basic-auth credentials must exist before the first haproxy-sync render.
+ensure_ops_basic_auth
 
 systemctl daemon-reload
 systemctl enable --now acme-webroot.service || log "WARN: could not start acme-webroot.service (ACME HTTP-01 will fail until it runs)"
@@ -172,9 +238,9 @@ else
 fi
 
 # --- 6. SSM agent (best effort; SSH is the primary access path) -------------------
-if systemctl list-unit-files 2>/dev/null | grep -q '^snap\.amazon-ssm-agent\.amazon-ssm-agent\.service'; then
+if grep -q '^snap\.amazon-ssm-agent\.amazon-ssm-agent\.service' <<< "$(systemctl list-unit-files 2>/dev/null || true)"; then
   systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent.service || log "WARN: could not start snap SSM agent"
-elif systemctl list-unit-files 2>/dev/null | grep -q '^amazon-ssm-agent\.service'; then
+elif grep -q '^amazon-ssm-agent\.service' <<< "$(systemctl list-unit-files 2>/dev/null || true)"; then
   systemctl enable --now amazon-ssm-agent.service || log "WARN: could not start SSM agent"
 else
   log "SSM agent unit not present; skipping (SSH still works)"
@@ -293,3 +359,4 @@ log "aws    : $(aws --version 2>&1 || true)"
 log "psql   : $(psql --version 2>/dev/null || true)"
 log "haproxy: $(/usr/sbin/haproxy -v | head -1)"
 log "timer  : $(systemctl is-enabled haproxy-sync.timer 2>/dev/null || true)"
+log "ops auth: /ops and /api/ops require HTTP Basic Auth (user ${OPS_AUTH_USER:-ops}; credentials in $OPS_AUTH_ENV_FILE, root-only; sudo cat to view)"

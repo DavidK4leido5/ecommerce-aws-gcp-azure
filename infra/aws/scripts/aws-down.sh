@@ -518,7 +518,7 @@ fi
 # 7. Local cleanup
 # -----------------------------------------------------------------------------------
 clean_generated_stale() {
-  rm -f "${OUTPUTS_FILE}" "${GENERATED_DIR}/ecommerce-workload.kubeconfig" "${GENERATED_DIR}/rds-app-credentials.env" "${GENERATED_DIR}/ghcr.env" "${GENERATED_DIR}/aws-up.state" "${GENERATED_DIR}/known_hosts" "${GENERATED_DIR}/known_hosts.old"
+  rm -f "${OUTPUTS_FILE}" "${GENERATED_DIR}/ecommerce-workload.kubeconfig" "${GENERATED_DIR}/rds-app-credentials.env" "${GENERATED_DIR}/ops-basic-auth.txt" "${GENERATED_DIR}/ghcr.env" "${GENERATED_DIR}/aws-up.state" "${GENERATED_DIR}/known_hosts" "${GENERATED_DIR}/known_hosts.old"
   rm -f "${GENERATED_DIR}"/*.kubeconfig "${GENERATED_DIR}"/*.tmp 2>/dev/null || true
   rm -rf "${GENERATED_DIR}/capi-rendered" "${GENERATED_DIR}/addons"
   return 0
@@ -530,7 +530,7 @@ log "Removed stale plan file: ${TERRAFORM_DIR}/tfplan (if present)"
 if [ "${TF_DESTROY_OK}" -eq 1 ]; then
   clean_generated_stale
   log "Cleaned stale deployment files under ${GENERATED_DIR} (kept logs/):"
-  log "  aws-outputs.env, kubeconfigs, rds-app-credentials.env, ghcr.env, capi-rendered/, addons/, aws-up.state, known_hosts"
+  log "  aws-outputs.env, kubeconfigs, rds-app-credentials.env, ops-basic-auth.txt, ghcr.env, capi-rendered/, addons/, aws-up.state, known_hosts"
 else
   warn "Terraform destroy did not complete: keeping ${OUTPUTS_FILE} and known_hosts for retry (tfplan removed)."
 fi

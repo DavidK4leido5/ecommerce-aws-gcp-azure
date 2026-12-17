@@ -1,9 +1,11 @@
 # @ecommerce/gateway
 
-NestJS 12 HTTP gateway and self-contained storefront for the ecommerce showcase.
-It serves the Northstar Supply UI at `/`, exposes the product/checkout/order API,
-calls the inventory and payments services over gRPC, and persists orders in
-`gateway_db` through Drizzle + `pg`.
+NestJS 12 HTTP gateway for the ecommerce showcase.
+It serves the React Northstar Supply storefront and the `/ops` operations dashboard
+from the built `apps/ecommerce-web` bundle at `/` and `/ops/`, exposes the
+product/checkout/order API plus the read-only `/api/ops/*` dashboard API, calls the
+inventory and payments services over gRPC, and persists orders in `gateway_db`
+through Drizzle + `pg`.
 
 ## Runtime
 
@@ -15,6 +17,8 @@ calls the inventory and payments services over gRPC, and persists orders in
 | `PAYMENTS_GRPC_URL` | `payments:50051` | Payments service address. |
 | `PROTO_DIR` | contracts `proto/` | Optional override read by `@ecommerce/contracts` `protoPath()`. |
 | `CORS_ORIGINS` | unset (no CORS) | Comma-separated browser origins allowed to call the API cross-origin, e.g. `https://davidk4leido5.github.io`. Scheme + host + optional port only (no path, wildcard, or credentials); trimmed, normalized, deduplicated. Unset/blank disables CORS entirely (same-origin only); invalid entries fail startup with a clear error. |
+| `PROMETHEUS_URL` | unset (metrics unavailable) | Optional base URL of the workload-cluster Prometheus, e.g. `http://prometheus.observability.svc.cluster.local:9090` (set by the AWS overlay). Unset/blank makes `/api/ops/metrics` return `{ available: false, ... }`; topology and logs still work. Normalized by trimming trailing slashes. |
+| `WEB_DIST_DIR` | `<repo>/apps/ecommerce-web/dist` | Optional override for the built React SPA directory served at `/` and `/ops/` (tests use it; Docker and local tsx resolve the default relative to the repo). |
 
 The gateway starts even when Postgres or the gRPC services are temporarily
 unreachable (`/healthz` stays green); DB and upstream failures are reported on
@@ -37,8 +41,11 @@ pnpm --filter @ecommerce/gateway test
 
 Compiled scripts: `node dist/db/migrate.js` and `node dist/db/seed.js` resolve the
 migrations folder as `<app>/drizzle` from both `src/db/*.ts` (tsx) and
-`dist/db/*.js` (container). Static assets are served from `<app>/public`, which is
-`path.resolve(__dirname, '..', 'public')` from `dist/main.js`.
+`dist/db/*.js` (container). Static assets are served from the built React app at
+`apps/ecommerce-web/dist` (resolved from `dist/main.js` as `../../ecommerce-web/dist`;
+`src/static-assets.ts` holds the resolver, `/ops` asset rewrite and SPA fallback).
+Build the SPA before starting the gateway locally: `pnpm --filter @ecommerce/web build`.
+The gateway image builds it automatically for `SERVICE=ecommerce-gateway`.
 
 ## HTTP API
 
@@ -51,6 +58,11 @@ All error responses are JSON `{ error, message }`. Successful shapes:
   Stock is merged from inventory `GetStock`; missing stock items become `available: 0, reserved: 0`. Inventory failure -> `502 { error: 'INVENTORY_SERVICE_ERROR', message }`.
 - `POST /api/checkout` -> `201 { order }` on success, `200 { order }` on an idempotent replay.
 - `GET /api/orders/:id` -> `200 { order }`; missing, blank, or invalid id -> `404 { error: 'ORDER_NOT_FOUND', message }` (`/api/orders` and `/api/orders/` also return `ORDER_NOT_FOUND`).
+- `GET /api/ops/overview` -> live cluster snapshot: nodes/VPS pools, pods, HPAs, deployments, recent events (Kubernetes API + metrics-server). Returns 503 JSON when the Kubernetes API is unavailable.
+- `GET /api/ops/metrics?window=15` -> fixed Prometheus series for gateway RPS/5xx/p95 and inventory/payments gRPC RPS/error rates. `window` is clamped to 5..60 minutes. Returns `200 { available: false, reason, series: [] }` when Prometheus is unset or a query fails.
+- `GET /api/ops/logs?service=gateway&lines=120` -> recent pod logs for `gateway`, `inventory` or `payments` (invalid service -> 400), merged from the current pods and capped to 20..200 lines.
+
+Full shapes and security rules are in [docs/ops-api-contract.md](../../docs/ops-api-contract.md). On AWS, HAProxy requires HTTP Basic Auth for `/ops*` and `/api/ops*`; locally the endpoints are unauthenticated like the rest of the API.
 
 Order shape:
 
@@ -118,50 +130,26 @@ Inventory contract in use: insufficient stock (including unknown product) = `FAI
 
 Route labels use the Express route pattern (`/api/products`, `/api/checkout`, `/api/orders/:id`, `/healthz`, `/metrics`), never raw ids. Successful static GET/HEAD requests are labelled `route="static"`; unmatched requests (including 404s) use `route="unmatched"`. Malformed JSON on `POST /api/checkout` is counted as `validation_error` and tagged `/api/checkout`. Idempotent replays count as `success`. Each checkout attempt records exactly one outcome in `CheckoutService`.
 
-## Storefront (`public/`)
+## React frontend (`apps/ecommerce-web`) and ops dashboard
 
-`index.html`, `styles.css`, `config.js`, `app.js`: self-contained (no CDNs, external fonts, or images; inline SVG sprite and CSS art), vanilla JS. All asset references are relative (`styles.css`, `config.js`, `app.js`), and API URLs are built from `window.__NORTHSTAR_CONFIG__.apiBaseUrl` (empty by default, meaning same-origin relative `/api/...` fetches). See [Static deployment (GitHub Pages)](#static-deployment-github-pages).
+The Northstar Supply storefront was rewritten from vanilla HTML/JS into a single React 19 + Vite 8 + TypeScript SPA in [`apps/ecommerce-web`](../../apps/ecommerce-web). It contains two routes:
 
-- Brand: Northstar Supply. Hero, collection, "How it runs" pipeline, footer, toast, receipt dialog.
-- Product grid from `GET /api/products` with price, stock badge (`In stock`, `Only N left` for `available <= 15`, `Out of stock`), add-to-cart disabled only when out of stock.
-- Cart: desktop sticky panel, mobile/tablet slide-over drawer (focus moved in/out, inert when closed, Escape/overlay/close button, body scroll lock); quantity steppers, remove, live total, optional email, loading state, readable mapped errors (409, 402, 400, 502, 500, network).
-- Cart persists in `localStorage` under `northstar.cart.v1` and reconciles with live stock on load/refresh; items removed or clamped to availability show a note. If the browser blocks storage the cart still works in memory.
-- Checkout sends `idempotencyKey` via `crypto.randomUUID()` (with a `getRandomValues`/Math.random fallback for non-secure contexts) and `customerEmail` only when non-blank. A key is reused only after a network-level failure; any HTTP response rotates it so a retry after a failed attempt starts cleanly. A `200` replay of a non-`paid` order is treated as an incomplete attempt, not a success.
-- On `201` paid: cart clears, receipt dialog opens with order id/status/total/items/payment reference/email/date + copy button, stock refreshes silently, focus/scroll restored on close. The receipt is read-only and no email is sent.
-- Accessible labels, `role=alert` errors, `role=status` toast/collection status, skip link, focus-visible styles, reduced-motion support, responsive layout down to 320px.
-- Out-of-stock and over-stock quantities are intentionally allowed in the cart (up to 99) so the real 409 reservation failure can be exercised from the UI; the server remains the source of truth.
+- `/`: the storefront (catalog, stock badges, cart drawer with persistence, checkout idempotency, receipt dialog, order lookup, toasts, accessibility and reduced-motion behavior preserved from the original implementation). Logic lives in `src/storefront/logic.ts` with Vitest coverage; UI is `src/storefront/StorefrontPage.tsx` plus components.
+- `/ops` and `/ops/*`: the live operations dashboard (Northstar Ops) that polls `/api/ops/overview`, `/api/ops/metrics` and `/api/ops/logs` to show the infrastructure as live cards, VPS/pod/HPA counts, metrics charts, autoscaling events and logs. See `src/ops/`.
 
-## Static deployment (GitHub Pages)
+Runtime config comes from `./config.js` (loaded before the app module): `window.__NORTHSTAR_CONFIG__ = { apiBaseUrl, basename }`. `apps/ecommerce-web/public/config.js` defaults to `{ apiBaseUrl: "", basename: "" }` (same-origin gateway). The built bundle uses relative asset URLs (`vite base: './'`) and works at the gateway root, under `/ops/`, and under the GitHub Pages project subpath.
 
-The same `public/` files work in two modes:
+### Serving, API and auth
 
-1. **Same-origin behind the gateway (default).** The gateway serves `public/` at `/`; `index.html` loads `styles.css`, `config.js`, and `app.js` via relative URLs, and the checked-in `config.js` sets `window.__NORTHSTAR_CONFIG__ = { apiBaseUrl: '' }`, so the storefront calls relative `/api/products` and `/api/checkout` on the gateway origin. No CORS is involved and no build step is needed.
-2. **Static GitHub Pages site.** The site is published under the repo subpath, e.g. `https://davidk4leido5.github.io/ecommerce-aws-gcp-azure/`. Because every asset reference is relative, `styles.css`, `config.js`, and `app.js` load from that subpath with no path rewriting. The Pages build must overwrite `public/config.js` so the storefront calls the public HTTPS gateway/API origin for `/api/...`.
+- **Gateway (same origin):** `src/static-assets.ts` serves the React dist at `/` and rewrites `/ops/config.js`, `/ops/assets/*` and deep `/ops/...` asset requests to the same files; `GET /ops`, `/ops/` and extensionless `/ops/*` return `index.html` (SPA fallback). `/api/`, `/healthz` and `/metrics` are never rewritten. The ops dashboard calls relative `/api/ops/...` URLs. On AWS, HAProxy basic auth protects `/ops*` and `/api/ops*`; the browser prompts once and sends the credentials with XHR/fetch.
+- **Ops API module:** `src/ops/` contains the controller, service, pure mappers, in-cluster `node:https` Kubernetes client (projected ServiceAccount token + CA; no kubeconfig), Prometheus `query_range` client (fixed queries only) and the Nest middleware for sampled access logs registered through `OpsModule`. `PROMETHEUS_URL` is optional; the AWS overlay sets it to `http://prometheus.observability.svc.cluster.local:9090` and `ops-rbac.yaml` grants the `ecommerce/default` ServiceAccount read-only access (no secrets, no writes). On AWS, `/api/ops/logs` reads pod logs through the Kubernetes API; no Loki is involved.
+- **Access logs:** the middleware writes `[access] METHOD route status durationMs` to stdout, sampled to about max 5 lines/second plus every 5xx; it skips `/metrics`, static assets and `/api/ops*` and never logs bodies, query strings, tokens or ids. Unmatched non-5xx requests are skipped.
 
-### How the Pages build generates `config.js`
+### GitHub Pages deployment
 
-`public/config.js` is pure runtime data and must load before `app.js`. The checked-in file stays same-origin (`{ apiBaseUrl: '' }`) so gateway deployments work untouched; the Pages build writes a deployment-specific copy of `config.js` into the Pages artifact only.
+The public storefront is still hosted on GitHub Pages at `https://davidk4leido5.github.io/ecommerce-aws-gcp-azure/`; the ops dashboard is not deployed on Pages (Pages cannot enforce server-side auth). The storefront's Ops link points at `API_BASE_URL + /ops/`, and visiting `/ops` on Pages redirects there via the generated `404.html`.
 
-In this repo that build is owned by the lead: `scripts/build-pages.mjs` (invoked by `.github/workflows/frontend-pages.yml`) copies `apps/ecommerce-gateway/public/` to `_site/`, fails if `index.html` contains any root-relative `href="/..."` or `src="/..."`, and overwrites `_site/config.js` from the `API_BASE_URL` repository variable (the AWS Terraform output `api_base_url`, e.g. `https://api.49-148-35-181.sslip.io`). The generated file is plain JavaScript:
-
-```js
-// _site/config.js generated by scripts/build-pages.mjs
-window.__NORTHSTAR_CONFIG__ = {"apiBaseUrl":"https://api.49-148-35-181.sslip.io"};
-```
-
-Reproduce locally from the repo root:
-
-```bash
-API_BASE_URL=https://api.49-148-35-181.sslip.io node scripts/build-pages.mjs --out _site
-cat _site/config.js
-```
-
-- Set repository variable `API_BASE_URL` to the public HTTPS gateway origin (AWS `api_base_url` from `infra/aws/generated/aws-outputs.env`, which is `https://<api_hostname>`; use `https://` for a Pages site, since mixed content is blocked). `build-pages.mjs` trims trailing slashes; `app.js` also trims surrounding whitespace and trailing `/`, so `https://host/` and `https://host/base/` both work.
-- If `API_BASE_URL` is empty, `build-pages.mjs` warns and writes `{"apiBaseUrl":""}`; the Pages site would then call `/api/...` on the Pages host, which has no API. Set the variable before relying on the deployed Pages site.
-- The checked-in `public/config.js` stays `{ apiBaseUrl: '' }`; the Pages workflow overwrites only the `_site/config.js` artifact copy, so same-origin gateway hosting never needs a build step.
-- `app.js` accepts any valid JS assignment for `window.__NORTHSTAR_CONFIG__` (the workflow uses `JSON.stringify`, i.e. double quotes); only `apiBaseUrl` is read, and a missing or empty value falls back to same-origin.
-- `app.js` builds API calls with `apiUrl(path)`: `apiBaseUrl` + `/api/products` and `apiBaseUrl` + `/api/checkout` (empty base keeps relative `/api/...`). No other origins are hard-coded in the storefront.
-- The site is a single page with no client-side routing, so no `404.html` or SPA fallback is required; fragment links (`#collection`, `#how`, `#top`) stay on the same Pages URL.
+`scripts/build-pages.mjs` (invoked by `.github/workflows/frontend-pages.yml`) copies the built `apps/ecommerce-web/dist` to `_site`, refuses a missing/unbuilt dist, writes `_site/config.js` from the `API_BASE_URL` repository variable plus `basename: "/ecommerce-aws-gcp-azure"`, validates relative references, and emits `404.html` (ops/unknown paths redirect to the API origin / project root). The workflow runs `pnpm install --frozen-lockfile`, `pnpm --filter @ecommerce/web build`, then `node scripts/build-pages.mjs --out _site`. Locally: `pnpm frontend:build` (builds web + writes `dist/pages`) or `pnpm --filter @ecommerce/web build && API_BASE_URL=https://api.example.sslip.io node scripts/build-pages.mjs --out _site`.
 
 ### CORS for the Pages origin
 
@@ -201,7 +189,10 @@ curl -sI -H 'Origin: https://evil.example' https://<api-hostname>/api/products
 - `api-exception.filter.test.ts`: JSON error normalization, malformed checkout JSON + metric, status mapping, headers-sent guard.
 - `config.test.ts`: defaults, overrides, CORS_ORIGINS parsing/fail-fast, fail-fast `DATABASE_URL`, invalid `PORT`.
 - `cors.test.ts`: CORS_ORIGINS parsing/normalization/rejection, options shape (GET/POST/OPTIONS, Content-Type/Accept, no credentials), and real Nest `enableCors` behavior on an ephemeral loopback server (allowed origin headers, checkout preflight, disallowed origin, same-origin requests, empty-origins no-CORS mode).
-- `storefront-pages.test.ts`: config.js default, relative asset references and script order in index.html, CSS with no root-relative URLs, and app.js API-base resolution in a DOM-less VM (empty/same-origin, generated Pages config, trailing-slash trimming, URL joining, and both fetch call sites using `apiUrl`).
+- `storefront-pages.test.ts`: rewritten for the React Pages pipeline (runs the real CLI against temp fixtures; checks `config.js`, `basename`, dist copy, `404.html`, relative references and error cases).
+- `static-assets.test.ts`: gateway dist resolution and the `/ops` asset rewrite / SPA fallback behavior.
+- `ops.mappers.test.ts`, `ops.service.test.ts`, `ops.access-log.test.ts`, `ops.kube-client.test.ts`: 79 tests for quantity parsing, classification, HPA/event/time mapping, Prometheus range parsing, HPA/overview/logs behavior with mocked Kubernetes + fetch, log merging, access-log sampling/leak prevention, and in-cluster credential/base-URL handling.
+- The React app has its own Vitest suites (`apps/ecommerce-web/src/config.test.ts`, `src/storefront/logic.test.ts`): 40 tests.
 
 ## Known limitations
 
@@ -209,5 +200,7 @@ curl -sI -H 'Origin: https://evil.example' https://<api-hostname>/api/products
 - A `CreatePayment` transport error after the provider charged releases stock and marks the order failed; there is no payment reconciliation/refund job.
 - Single currency; no auth/admin/customer accounts; no receipt email (the receipt dialog states this).
 - The storefront does not cap cart quantities at current stock (only 99/item); over-ordering surfaces the server's 409 and then clamps the cart to refreshed availability.
+- The ops dashboard and `/api/ops/*` expose internal topology and logs. On AWS they are protected by HAProxy basic auth (generated at bootstrap), and the API is read-only; the dashboard is not hosted on GitHub Pages (Pages `/ops` redirects to the API origin). Do not expose the workload NodePort or API origin without preserving that auth.
+- The ops API reads the Kubernetes API with the `ecommerce/default` ServiceAccount under a read-only ClusterRole. It does not return secrets, tokens or env, but logs can contain customer emails/order details. The gateway access log is sampled; live logs have no historical storage.
 - `GET /api/orders/:id` is unauthenticated (order UUID is the capability); acceptable for the showcase, not for production.
 - GitHub Pages hosting requires a publicly reachable HTTPS API origin and the Pages origin in `CORS_ORIGINS`; a local-only gateway cannot be called from Pages. The checked-in `config.js` intentionally defaults to same-origin, so Pages only works after the workflow overwrites it.

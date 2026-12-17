@@ -2,7 +2,8 @@
 
 This guide takes the ecommerce showcase from the local Docker Desktop stack to a self-hosted AWS deployment. It was exercised end to end in a live AWS account on 2026-12-17 (see the root README validation note).
 
-- **Storefront (frontend):** static site on GitHub Pages, deployed by GitHub Actions.
+- **Storefront (frontend):** React 19 + Vite SPA (`apps/ecommerce-web`) built and deployed to GitHub Pages by GitHub Actions.
+- **Ops dashboard and observability (AWS):** the same React SPA serves a live `/ops` operations console from the gateway, behind HAProxy basic auth. A lightweight Prometheus on the platform node scrapes app `/metrics`; the gateway's read-only `/api/ops/*` endpoints combine the Kubernetes API, metrics-server, Prometheus and live pod logs. No Loki or Grafana runs on AWS.
 - **API:** self-hosted HTTPS directly on the manager EC2 (HAProxy + Let's Encrypt), forwarded to NGINX Gateway Fabric on a CAPI/CAPA workload cluster. No CloudFront or CDN. CAPA creates one internal classic ELB for the workload cluster's kubeadm API server (required by CAPA's kubeadm control plane); it is not the public entry point.
 - **Microservices:** `gateway`, `inventory`, and `payments` on a self-hosted kubeadm cluster created with Cluster API (CAPI) and Cluster API Provider AWS (CAPA).
 - **Database:** Amazon RDS for PostgreSQL in private subnets, with the master password managed in Secrets Manager.
@@ -10,7 +11,7 @@ This guide takes the ecommerce showcase from the local Docker Desktop stack to a
 
 You run every AWS step yourself from the CLI. The repository provides Terraform, CAPI/CAPA manifests, bootstrap scripts, one-command lifecycle scripts, and GitHub Actions workflows. Only two things happen outside the CLI/Terraform workflow: creating the IAM access key (bootstrap credential) and toggling GHCR package visibility in GitHub (or supplying a pull token).
 
-**Architecture map:** [docs/aws-infrastructure-map.png](aws-infrastructure-map.png) (visual map of every component and connection; editable source in [docs/aws-infrastructure-map.html](aws-infrastructure-map.html)). It shows the one-app-pod-per-VPS layout (t3.micro service pools with required anti-affinity, plus a t3.small platform node) and the Cluster Autoscaler EC2 node-scaling chain, whose live verification is still pending.
+**Architecture map:** [docs/aws-infrastructure-map.png](aws-infrastructure-map.png) (visual map of every component and connection; editable source in [docs/aws-infrastructure-map.html](aws-infrastructure-map.html)). It shows the one-app-pod-per-VPS layout (`t3.micro` service pools with required anti-affinity plus a `t3.small` platform node), the Cluster Autoscaler EC2 node-scaling chain, and the React/GitHub Pages ops UI with Prometheus on the platform node. Live verification of the current layout and dashboard is still pending; see the README validation note.
 
 ![AWS infrastructure map](aws-infrastructure-map.png)
 
@@ -18,26 +19,29 @@ Deep-dive references:
 
 - [infra/aws/terraform/README.md](../infra/aws/terraform/README.md): resources, security groups, TLS/certbot, cost, state, troubleshooting.
 - [infra/aws/capi/README.md](../infra/aws/capi/README.md): CAPI/CAPA versions, add-ons, run order, risks.
-- [infra/aws/addons/README.md](../infra/aws/addons/README.md): NGF and Cluster Autoscaler add-on details.
+- [infra/aws/addons/README.md](../infra/aws/addons/README.md): NGF, metrics-server, Prometheus and Cluster Autoscaler add-on details.
+- [docs/ops-api-contract.md](ops-api-contract.md): read-only `/api/ops/*` contract used by the React dashboard.
 - [README.md](../README.md): local stack, tests, architecture overview.
 
 ## 1. Architecture
 
 ```text
-GitHub Actions: images.yml ---> GHCR ecommerce-{gateway,inventory,payments}:latest
-GitHub Actions: frontend-pages.yml ---> GitHub Pages (https://davidk4leido5.github.io/ecommerce-aws-gcp-azure/)
+GitHub Actions: images.yml ---> GHCR ecommerce-{gateway,inventory,payments}:latest (gateway image also serves the React SPA + /api/ops)
+GitHub Actions: frontend-pages.yml ---> GitHub Pages React SPA (https://davidk4leido5.github.io/ecommerce-aws-gcp-azure/)
 
-Browser (GitHub Pages, HTTPS)
+Browser (GitHub Pages React storefront, HTTPS)
    |  fetch API_BASE_URL + /api/...  (CORS_ORIGINS = GitHub Pages origin)
+   |  Ops link / Pages /ops ---> API origin /ops/ (React ops dashboard)
    v
 https://api.<manager-eip-with-dashes>.sslip.io   (or custom api_hostname, Let's Encrypt cert)
    |  TCP 443 -> manager Elastic IP
    v
 Manager EC2 (t4g.small, Ubuntu 24.04 arm64, Elastic IP, K3s v1.36.8+k3s1)
    - HAProxy :443  TLS termination (certbot/Let's Encrypt cert) -> all workload nodes :30080
+   - HAProxy :443  HTTP Basic Auth on /ops* and /api/ops* only (user 'ops', password generated at bootstrap; /ops/* assets included)
    - HAProxy :80   ACME HTTP-01 webroot (/.well-known/acme-challenge/) + 301 redirect to HTTPS
    - HAProxy :6443 -> workload control plane :6443 (admin path; TLS passthrough)
-   - K3s API on 127.0.0.1:6444, CAPI v1.15.0 + CAPA v2.13.1 controllers
+   - K3s API on 127.0.0.1:6444, CAPI v1.15.0 + CAPA v2.13.1 controllers, Cluster Autoscaler v1.35.3
    - clusterctl / clusterawsadm / helm / aws CLI / psql client / certbot installed on first boot
    - CAPI objects live in namespace 'capi'
    |  CAPI/CAPA creates the workload EC2 instances + one internal classic ELB for the API server
@@ -56,6 +60,8 @@ Workload cluster ecommerce-workload (Kubernetes v1.35.7, CAPA Ubuntu 24.04 x86_6
    - Calico CNI, AWS CCM (ClusterResourceSet), Gateway API v1.7.0,
      NGINX Gateway Fabric 2.9.2, metrics-server, Cluster Autoscaler v1.35.3 (open-source, on the manager)
    - namespace ecommerce: Deployments, HPAs, migration Jobs, Gateway + HTTPRoute
+   - gateway /api/ops/{overview,metrics,logs}: read-only cluster snapshot + metrics + logs for the React dashboard
+   - platform node also runs: metrics-server, CoreDNS, Prometheus v3.17.0 (namespace observability; scrapes app /metrics; 6 h / 350 MB)
    |  TLS (sslmode=no-verify), TCP 5432 from the workload security group
    v
 Amazon RDS PostgreSQL 17.12 (db.t4g.micro, 20 GB gp3, private DB subnets, Secrets Manager password)
@@ -88,7 +94,7 @@ Estimated on-demand cost in `ap-southeast-1` as of December 2026: **about USD 15
 
 For a learning session, apply the stack, run the checks and demo, then run `bash infra/aws/scripts/aws-down.sh` (or manual teardown) the same day. The `$100` AWS Budget (`budget_limit_usd = "100"`) is an **email alert only** at 80% actual and 100% forecasted; it does not cap spending or charge your card. Treat it as an early warning and rely on teardown to stop the meter.
 
-Expected timings: Terraform apply 10-20 minutes (RDS 8-15, manager 3-6); manager first boot 4-8 minutes (apt, K3s, Helm, AWS CLI, certbot); CAPI cluster 10-15 minutes; add-ons and RDS init 5-10 minutes; app deploy 3-5 minutes; Pages workflow 1-2 minutes. Total around 40-60 minutes.
+Expected timings: Terraform apply 10-20 minutes (RDS 8-15, manager 3-6); manager first boot 4-8 minutes (apt, K3s, Helm, AWS CLI, certbot); CAPI cluster 10-15 minutes; add-ons, Prometheus and RDS init 5-10 minutes; app deploy 3-5 minutes; Pages workflow (pnpm install, React build, deploy) 2-4 minutes. Total around 45-65 minutes.
 
 ## 3. Before you start
 
@@ -320,7 +326,7 @@ bash infra/aws/scripts/deploy-app.sh
 - **preflight:** tools present; K3s `v1.34-v1.37`; `API_BASE_URL`/`API_HOSTNAME` consistent; DNS resolves to the manager EIP; HAProxy `:443` serves a trusted Let's Encrypt certificate (any HTTP code, 502/503 expected before the workload cluster); `:80` redirects to HTTPS; ACME probe returns 404; RDS TCP reachable; a CAPA Ubuntu 24.04 AMI exists for Kubernetes `v1.35.7` (currently `capa-ami-ubuntu-24.04-v1.35.7-...`).
 - **Step 1:** `clusterctl` and `clusterawsadm` install (version comparison strips a leading `v` because clusterawsadm prints `2.13.1` while clusterctl prints `v1.15.0`); `clusterawsadm` creates CloudFormation stack `cluster-api-provider-aws-sigs-k8s-io` (a few minutes); `clusterctl init` installs cert-manager, CAPI, kubeadm providers, and CAPA; four controller Deployments become Ready. If GitHub rate-limits downloads, set `GITHUB_TOKEN` and re-run.
 - **Step 2:** CAPA creates an internal classic ELB `ecommerce-workload-apiserver` plus 1 control-plane (`t3.small`) and 4 worker EC2 instances: `gateway-md`, `inventory-md`, `payments-md` each 1 x `t3.micro`, plus `platform-md` 1 x `t3.small`, all x86_64 with public IPs, workload security group, 20 GB gp3 root volumes and no swap. `apply-cluster.sh` waits for the kubeconfig secret and writes `infra/aws/generated/ecommerce-workload.kubeconfig`. Expect Nodes `NotReady` until Calico in step 3. Worker nodes register with `ecommerce.microservice=<pool>` labels from their KubeadmConfigTemplate; check with `kubectl --kubeconfig "$KUBECONFIG" get nodes -L ecommerce.microservice`.
-- **Step 3:** Calico becomes Ready; AWS CCM (applied by ClusterResourceSet) sets providerIDs and removes the uninitialized taint; all Nodes become `Ready`; `install-addons.sh` pins CoreDNS to `platform-md` (nodeSelector `ecommerce.microservice=platform`) and installs NGF and metrics-server on the platform node; `kubectl top nodes` works; Cluster Autoscaler is installed on the manager cluster (`KUBECONFIG="$HOME/.kube/config" kubectl -n cluster-autoscaler get pods`).
+- **Step 3:** Calico becomes Ready; AWS CCM (applied by ClusterResourceSet) sets providerIDs and removes the uninitialized taint; all Nodes become `Ready`; `install-addons.sh` pins CoreDNS to `platform-md` (nodeSelector `ecommerce.microservice=platform`), installs NGF, metrics-server and lightweight Prometheus (`observability/prometheus`, also pinned to the platform node), and installs Cluster Autoscaler on the manager cluster (`KUBECONFIG="$HOME/.kube/config" kubectl -n cluster-autoscaler get pods`). `kubectl top nodes` works; `kubectl --kubeconfig "$WORKLOAD_KUBECONFIG" -n observability get pods` shows Prometheus Ready. The gateway RBAC (`ops-rbac.yaml`) is applied with the overlay in step 5.
 - **Step 4:** `init-rds.sh` connects to RDS with the `psql` client and the Secrets Manager master credentials, creates `gateway_db`, `inventory_db`, `payments_db`, users `gateway_app`, `inventory_app`, `payments_app`, stores generated app passwords in `infra/aws/generated/rds-app-credentials.env` (chmod 600), and creates Secrets in namespace `ecommerce`. Never commit that file.
 - **Step 5:** migration Jobs complete, Deployments roll out, HPAs and Gateway/NGF data plane appear, and the direct API answers on `https://$apiHost/healthz` (200).
 
@@ -398,6 +404,56 @@ gh run watch --repo DavidK4leido5/ecommerce-aws-gcp-azure
 On Windows Git Bash omit the PowerShell `$apiUrl` line and use `API_BASE_URL=$(cd infra/aws/terraform && terraform output -raw api_base_url)` instead. You can also set the variable in GitHub UI: Settings -> Secrets and variables -> Actions -> Variables -> `API_BASE_URL`. Then open `https://davidk4leido5.github.io/ecommerce-aws-gcp-azure/`. The workflow writes `config.js` with `apiBaseUrl = API_BASE_URL`; the gateway allows `https://davidk4leido5.github.io` via `CORS_ORIGINS`.
 
 If the Elastic IP changes (for example after a full teardown/recreate), the default `api.<eip>.sslip.io` hostname changes too: update `API_BASE_URL` and re-run `frontend-pages.yml`. With a custom `api_hostname`, update the A record instead and re-run bootstrap if the certificate must be reissued.
+## 7.1 Ops dashboard and observability (AWS)
+
+The AWS stack uses the lightweight Option B observability design: no extra EC2 instance, no Loki and no Grafana on AWS.
+
+**What runs where**
+
+- **Prometheus v3.17.0** (one pod, namespace `observability`): deployed by `infra/aws/addons/prometheus.yaml` as step 6 of `install-addons.sh`, pinned to `platform-md` (`ecommerce.microservice=platform`). It discovers pods in namespace `ecommerce` with label `metrics=enabled` and container port name `http`, scrapes `/metrics` every 15s, and keeps 6 h / 350 MB in an `emptyDir` (512 MiB size limit). Resources: requests 50m CPU / 128Mi, limits 300m CPU / 384Mi. Service: `prometheus.observability.svc.cluster.local:9090`.
+- **Gateway ops API** (`apps/ecommerce-gateway/src/ops`, read-only): `GET /api/ops/overview` (nodes/pools, pods, HPAs, deployments, recent events from the Kubernetes API plus metrics-server CPU/memory), `GET /api/ops/metrics?window=15` (fixed PromQL series for gateway RPS/5xx/p95 and inventory/payments gRPC RPS/error rates) and `GET /api/ops/logs?service=gateway&lines=120` (current pod logs streamed from the Kubernetes API; no historical log store). Full shapes are in [docs/ops-api-contract.md](ops-api-contract.md).
+- **RBAC**: `infra/k8s/overlays/aws/ops-rbac.yaml` binds a read-only ClusterRole to the `ecommerce/default` ServiceAccount: nodes/pods/pods-log/services/endpoints/events, metrics-server, HPAs and deployments/replicasets. No write verbs, no secrets/configmaps. Gateway env `PROMETHEUS_URL` points at the Prometheus Service.
+- **Gateway access log**: sampled `[access] METHOD route status durationMs` stdout lines (about max 5/second plus every 5xx; no bodies, query strings or tokens; `/metrics`, static assets and `/api/ops*` skipped) so the live logs panel shows request activity under k6 without flooding.
+- **React UI**: the React SPA (`apps/ecommerce-web`) contains the storefront and the `/ops` dashboard. The public storefront is deployed to GitHub Pages; the ops dashboard is served by the gateway at `https://$API_HOSTNAME/ops/` (same origin as `/api/ops/`, so HAProxy basic auth works cleanly). The storefront's Ops link points to that URL; visiting `/ops` on GitHub Pages redirects to the API origin. `/ops` polls the three ops endpoints and renders live topology (nodes/VPS pools, pods, HPAs), metrics charts, autoscaling events and logs.
+
+**HAProxy basic auth and credentials**
+
+- `/ops*` and `/api/ops*` require HTTP Basic Auth on the HTTPS frontend; `/`, `/api/products`, `/api/checkout`, `/api/orders`, `/healthz` and `/metrics` stay public.
+- On first boot the manager bootstrap generates username `ops` and a 128-bit random password exactly once into `/etc/haproxy/ops-basic-auth.env` (root-only 0600); reruns preserve it. `haproxy-sync.sh` renders the HAProxy userlist from that file into the root-only `/etc/haproxy/haproxy.cfg`. Credentials are never stored in Terraform state or outputs.
+- `aws-up.sh` copies the credentials over SSH after bootstrap to gitignored `infra/aws/generated/ops-basic-auth.txt` (chmod 600) and logs how to retrieve them. To fetch manually from the manager:
+
+```bash
+ssh -i ~/.ssh/ecommerce-aws ubuntu@$API_HOSTNAME 'sudo cat /etc/haproxy/ops-basic-auth.env'
+```
+
+- The existing manager caveat: `user_data_replace_on_change = false`, so this user-data change applies to the next fresh manager. Because the stack is torn down, the next `aws-up.sh` gets it automatically. If an older manager is still running, update `bootstrap.sh`, `haproxy-sync.sh` and `haproxy.cfg.tmpl` on it and rerun bootstrap (or recreate the manager); `aws-up.sh` warns when credentials are missing.
+
+![Northstar Ops dashboard preview, rendered from mocked API responses](ops-dashboard-preview.png)
+
+*Preview of the React `/ops` dashboard (scaled-out payments state) rendered from mocked API responses; live values and node names will differ.*
+
+**Open and verify after deployment**
+
+```bash
+# 1. Prometheus is scraping (after some traffic)
+kubectl --kubeconfig ~/ecommerce-aws-gcp-azure/infra/aws/generated/ecommerce-workload.kubeconfig -n observability get pods
+curl -sS https://$API_HOSTNAME/healthz
+curl -sS -o /dev/null -w '%{http_code}\n' https://$API_HOSTNAME/ops/                     # 401 without credentials
+curl -sS -u "ops:$OPS_PASSWORD" -o /dev/null -w '%{http_code}\n' https://$API_HOSTNAME/ops/ # 200 with credentials
+curl -sS -u "ops:$OPS_PASSWORD" https://$API_HOSTNAME/api/ops/overview | jq '{nodes: (.nodes|length), pods: (.pods|length), hpas: (.hpas|length), prometheus}'
+curl -sS -u "ops:$OPS_PASSWORD" 'https://$API_HOSTNAME/api/ops/logs?service=gateway&lines=20' | jq '.lines | length'
+```
+
+Open `https://$API_HOSTNAME/ops/` in the browser (sign in with the generated credentials) and run the node-scale load test in section 8. Under load the dashboard should show HPA changes and a new VPS node card for the service that went Pending, plus autoscaling events; the logs panel shows sampled gateway access lines and any app stdout.
+
+**Limits**
+
+- Prometheus scrapes only the app pods' `/metrics` (no kubelet/cAdvisor, node-exporter, kube-state-metrics or alerting rules). Live CPU/memory come from metrics-server snapshots; historical charts cover app request/error/latency series only.
+- Logs are read live from current pods via the Kubernetes API; once a pod is removed on scale-in its logs are gone. There is no Loki, no log archive and no Grafana UI on AWS; the local kube-prometheus-stack remains for the Docker Desktop stack.
+- The platform node is a single `t3.small` (2 GiB) now hosting NGF data plane, NGF controller, CoreDNS, metrics-server and Prometheus. Watch its memory under load; trim Prometheus retention/limits if it gets tight.
+- The ops API uses the default `ecommerce` ServiceAccount with a read-only ClusterRole; all pods in that namespace technically share the token. Logs can contain customer emails/order details, so `/ops*` and `/api/ops*` must stay behind basic auth. For production, use a dedicated ServiceAccount and stronger auth.
+- This dashboard/Prometheus/auth path is statically validated, unit-tested and mocked only so far. Verify the in-cluster SA HTTPS calls, metrics-server and Prometheus payloads, log streaming, HAProxy 401/200 behavior, and platform memory on the next live `aws-up.sh`.
+
 ## 8. End-to-end verification checklist
 
 Run these from your laptop after step 5 and the Pages workflow. In Git Bash:
@@ -602,6 +658,12 @@ Stopping EC2 instances is **not** a full pause: stopped instances still bill EBS
 | `init-rds.sh` cannot connect to RDS | Run `preflight.sh`; the RDS SG must allow 5432 from manager and workload SGs; RDS must be in the same VPC. Check `aws secretsmanager get-secret-value --secret-id $RDS_MASTER_SECRET_ARN --query SecretString --output text | jq 'keys'`. |
 | Pods fail with `401 Unauthorized` pulling GHCR | Make the three packages public, or export `GHCR_TOKEN` / `GHCR_USERNAME` and rerun `deploy-app.sh`. Check with `docker manifest inspect ghcr.io/davidk4leido5/ecommerce-gateway:latest` after `docker logout ghcr.io`. |
 | Pages loads but product list errors | Set the `API_BASE_URL` repository variable to `terraform output -raw api_base_url` (no trailing slash) and rerun `frontend-pages.yml`. Confirm gateway `CORS_ORIGINS` is `https://davidk4leido5.github.io`; check browser DevTools Network/Console for TLS or CORS errors. |
+| `/ops` or `/api/ops/*` returns 401 / browser keeps prompting | HAProxy basic auth is working: use the generated credentials. On the manager they are in `/etc/haproxy/ops-basic-auth.env` (sudo cat); after `aws-up.sh` they are in `infra/aws/generated/ops-basic-auth.txt`. If the local file is missing on a resumed run, run `aws-up.sh --from wait-manager --yes` or copy manually. The realm is `Northstar Ops`; storefront routes should not prompt. |
+| `/ops` loads but shows `Kubernetes API unavailable` (503) | Check `ops-rbac.yaml` was applied with the overlay, the gateway pod is Running, and RBAC: `kubectl --kubeconfig ... auth can-i list pods --as=system:serviceaccount:ecommerce:default -n ecommerce` and `... auth can-i get pods/log ...`. Check gateway logs. |
+| `/ops` metrics charts show `Prometheus data unavailable` | Check `kubectl --kubeconfig ... -n observability get pods,svc` and `kubectl --kubeconfig ... -n observability logs deployment/prometheus --tail=80`. Confirm gateway env `PROMETHEUS_URL=http://prometheus.observability.svc.cluster.local:9090`. If you changed the Prometheus ConfigMap, restart Prometheus or POST `/-/reload`. Until the first samples arrive, charts are empty; generate a little traffic. |
+| Ops logs are empty or sparse | Only current Running/Ready pods are read via the Kubernetes API; logs disappear when pods terminate on scale-in. Gateway access lines are sampled (about max 5/sec plus 5xx). Inventory/payments log mostly at startup/errors; check `kubectl --kubeconfig ... -n ecommerce logs deploy/<service> --tail=50`. |
+| Platform node memory pressure / Prometheus or NGF evicted | The platform `t3.small` (2 GiB) runs NGF, CoreDNS, metrics-server and Prometheus. Check `kubectl --kubeconfig ... top node` and `kubectl --kubeconfig ... -n observability describe pod -l app.kubernetes.io/name=prometheus`. Lower Prometheus limit/retention or `--storage.tsdb.retention.size` in `prometheus.yaml`, or move monitoring to a dedicated node later. |
+| GitHub Pages workflow fails on pnpm/Vite | Ensure the workflow ran after `apps/ecommerce-web` and lockfile changes; it runs `pnpm install --frozen-lockfile` then `pnpm --filter @ecommerce/web build` and `node scripts/build-pages.mjs --out _site`. Locally reproduce with `pnpm --filter @ecommerce/web build && node scripts/build-pages.mjs --out _site`. |
 | CORS error in browser | The CORS origin is scheme + host only, no path (`https://davidk4leido5.github.io`). Verify with the `OPTIONS` curl in section 8. |
 | `aws-down.sh` says instances are still terminating | CAPA can take a few minutes to delete nodes. Re-run `bash infra/aws/scripts/aws-down.sh --yes`; it skips already-deleted resources and continues from Terraform destroy. |
 | Terraform destroy fails on VPC dependencies | Delete the CAPI workload cluster first and wait for EC2/EBS/ENIs to disappear; RDS and security groups may still be deleting. Rerun `terraform destroy`. |
@@ -612,19 +674,19 @@ Stopping EC2 instances is **not** a full pause: stopped instances still bill EBS
 
 - **Terraform** files are split by concern in `infra/aws/terraform`: `vpc.tf`, `security-groups.tf`, `iam.tf`, `manager.tf`, `rds.tf`, `budget.tf`, `outputs.tf`. Read `templates/user-data.yaml.tftpl`, `files/bootstrap.sh`, and `files/haproxy.cfg.tmpl` to see how the manager bootstraps K3s, certbot, and HAProxy.
 - **CAPI/CAPA** manifests are in `infra/aws/capi/templates/cluster.yaml.tpl`; the `capi` namespace objects are the Cluster, AWSCluster, KubeadmControlPlane, MachineDeployments, and KubeadmConfigTemplates. `clusterctl describe cluster ecommerce-workload -n capi` is a good live view.
-- **HAProxy sync** is a systemd timer on the manager that reads CAPI Machines every 10 seconds and rewrites `/etc/haproxy/haproxy.cfg`: `:443` terminates TLS and forwards to all workload nodes on `:30080`; `:6443` passthrough goes to the control plane; `:80` serves ACME and redirects. It is the glue between the static Elastic IP and dynamic workload nodes.
+- **HAProxy sync** is a systemd timer on the manager that reads CAPI Machines every 10 seconds and rewrites `/etc/haproxy/haproxy.cfg`: `:443` terminates TLS, enforces basic auth on `/ops*` and `/api/ops*`, and forwards to all workload nodes on `:30080`; `:6443` passthrough goes to the control plane; `:80` serves ACME and redirects. It is the glue between the static Elastic IP and dynamic workload nodes. The ops credentials come from `/etc/haproxy/ops-basic-auth.env`, generated once by bootstrap.
 - **RDS** is private, encrypted, and uses Secrets Manager for the master password; app users and databases are created by `init-rds.sh` and app passwords live only in the gitignored `infra/aws/generated/` directory and Kubernetes Secrets. The `psql` package on the manager is only the client. App `DATABASE_URL` values use `sslmode=no-verify` because Node's `pg` driver (v9) treats `sslmode=require` as `verify-full` and the RDS CA is not in Node's trust store; the connection is still TLS-encrypted, just without CA verification. For production, mount the Amazon RDS CA bundle and use `verify-full`.
-- **GitHub Actions** has three workflows: `ci.yml` (typecheck/test/build), `images.yml` (GHCR images), and `frontend-pages.yml` (static storefront to Pages).
+- **GitHub Actions** has three workflows: `ci.yml` (typecheck/test/build, including the React app and gateway ops API), `images.yml` (GHCR images; the gateway image builds and serves the React SPA), and `frontend-pages.yml` (pnpm install, build `@ecommerce/web`, assemble the React Pages artifact with `scripts/build-pages.mjs`, deploy to Pages).
 - **Lifecycle scripts:** `infra/aws/scripts/aws-down.sh`, `aws-up.sh`, and `lifecycle-lib.sh`; read their headers (`--help`) for the step list, state file, and resume behavior.
 
 ## 13. Known limitations
 
 - Manager IAM role uses `AdministratorAccess` for the demo so CAPA and `clusterawsadm` can create resources. For production, scope IAM down and use a remote Terraform backend with encryption and locking.
 - Single control-plane node; no HA. RDS is Single-AZ. Workload nodes have public IPs (cost included in the estimate). The manager is the single public entry point; if it fails, the workload cluster keeps running but the public API is down until the manager is restored.
-- The manager is arm64 (`t4g.small`, Canonical Ubuntu) while the workload nodes are x86_64 (control plane `t3.small`, three `t3.micro` service micro VPS and one `t3.small` platform node, CAPA Ubuntu) because CAPA publishes its Ubuntu 24.04 AMIs for x86_64 only. The control plane is a 2 GB instance without swap, which is tight for production but adequate for this demo. One app pod per micro VPS keeps the 1 GiB service nodes from being overpacked, though each node still runs Calico and kube-proxy; the platform node is 2 GiB because it carries NGF traffic, CoreDNS and metrics-server. The workload API server sits behind one internal classic ELB created by CAPA (outside Terraform state); the public entry point remains the manager HAProxy.
+- The manager is arm64 (`t4g.small`, Canonical Ubuntu) while the workload nodes are x86_64 (control plane `t3.small`, three `t3.micro` service micro VPS and one `t3.small` platform node, CAPA Ubuntu) because CAPA publishes its Ubuntu 24.04 AMIs for x86_64 only. The control plane is a 2 GB instance without swap, which is tight for production but adequate for this demo. One app pod per micro VPS keeps the 1 GiB service nodes from being overpacked, though each node still runs Calico and kube-proxy; the platform node is 2 GiB because it carries NGF traffic, CoreDNS, metrics-server and Prometheus. The workload API server sits behind one internal classic ELB created by CAPA (outside Terraform state); the public entry point remains the manager HAProxy.
 - No CDN, WAF, or caching in front of the API. Let's Encrypt certificates renew via `certbot.timer`; there is no expiry monitoring, so check `openssl x509 ... -enddate` or `sudo certbot certificates` occasionally. A custom domain is more durable than the default `sslip.io` hostname (which depends on a third-party wildcard DNS service and the manager EIP).
 - CAPA v2.13.1 uses the CAPI v1beta1 provider contract. CAPI v1.15 still serves those APIs, but CAPI v1.16 removes them; upgrade CAPA and move manifests to v1beta2 before upgrading CAPI.
-- No Prometheus/Grafana stack is installed on AWS in this phase; the local observability stack remains in `infra/observability`. App `/metrics` endpoints are available if you add scraping later.
+- AWS observability is intentionally lightweight (Option B): one Prometheus pod on the platform node scrapes app `/metrics`, logs stream live from the Kubernetes API, and the React `/ops` dashboard reads the gateway's read-only `/api/ops/*` endpoints. There is no Loki, no Grafana, no alerting rules and no historical log store on AWS; the local kube-prometheus-stack in `infra/observability` remains for Docker Desktop. The platform node (2 GiB) now shares NGF, CoreDNS, metrics-server and Prometheus, so watch its memory under load. HAProxy basic auth protects `/ops*` and `/api/ops*`; credentials live in gitignored `infra/aws/generated/ops-basic-auth.txt` after `aws-up.sh` and root-only `/etc/haproxy/ops-basic-auth.env` on the manager.
 - Cluster Autoscaler is installed by default (open-source `kubernetes/autoscaler` on the manager, not an AWS-managed service) and scales CAPI MachineDeployments for the three service pools between 1 and 2 nodes each (`gateway-md`, `inventory-md`, `payments-md`; 3 -> 6 service `t3.micro` VPS, plus 1 `t3.small` platform node). Required anti-affinity keeps one app pod per VPS and `payments-hpa.yaml` gives payments its own CPU HPA. The node-scale path, including CAPA adding/terminating EC2 workers from pending pods, has not yet been exercised live end to end, while HPA pod scaling works with metrics-server (verified on the local stack; idle HPA targets verified on AWS).
 - GHCR packages must be public or pulled with a token. CloudFront is not used. The AWS workload does not use EBS PVCs; RDS is external. If you add stateful workloads, install the AWS EBS CSI driver.
 - The local Terraform state contains resource metadata and the RDS secret ARN, not the RDS password. Protect it and consider an S3 backend for teams.

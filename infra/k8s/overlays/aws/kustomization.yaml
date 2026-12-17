@@ -26,6 +26,8 @@ resources:
   - ../../base
   # AWS-only: payments gets the same CPU HPA as gateway/inventory (local keeps payments at 1).
   - payments-hpa.yaml
+  # Read-only ClusterRole/Binding for the ops dashboard API via ecommerce/default.
+  - ops-rbac.yaml
 
 # Build-stamped :latest images are pulled on every pod start / migration run.
 images:
@@ -80,6 +82,11 @@ patches:
         value:
           name: CORS_ORIGINS
           value: https://davidk4leido5.github.io
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: PROMETHEUS_URL
+          value: http://prometheus.observability.svc.cluster.local:9090
 
   # Dedicated VPS pools with ONE APP POD PER VPS (AWS only):
   #   - each service's pods run only on its own pool's nodes (nodeSelector), and

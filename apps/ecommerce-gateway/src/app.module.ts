@@ -8,9 +8,10 @@ import { GrpcModule } from './grpc/grpc.module';
 import { HealthController } from './health.controller';
 import { MetricsModule } from './metrics/metrics.module';
 import { OrdersModule } from './orders/orders.module';
+import { OpsModule } from './ops/ops.module';
 
 @Module({
-  imports: [ConfigModule, DatabaseModule, GrpcModule, MetricsModule, CatalogModule, OrdersModule],
+  imports: [ConfigModule, DatabaseModule, GrpcModule, MetricsModule, CatalogModule, OrdersModule, OpsModule],
   controllers: [HealthController],
   providers: [{ provide: APP_FILTER, useClass: ApiExceptionFilter }],
 })

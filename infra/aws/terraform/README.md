@@ -6,10 +6,11 @@ self-hosted HTTPS API on the manager Elastic IP, an optional AWS Budget, and the
 generated `aws-outputs.env` consumed by capi-dev's scripts. There is no CDN or
 managed TLS front door: the manager terminates TLS on `:443` for the API
 hostname, serves the ACME HTTP-01 challenge on `:80`, and passes the workload
-Kubernetes API through on `:6443`. The CAPI/CAPA workload cluster (one kubeadm
-control plane plus dedicated VPS pools: `t3.micro` gateway/inventory/payments micro VPS
-with one app pod each, and a `t3.small` platform node for NGF/CoreDNS/metrics-server) is
-created by the manifests in `infra/aws/capi` using the outputs produced here.
+Kubernetes API through on `:6443`, and protects `/ops*` and `/api/ops*` with HTTP Basic
+Auth. The CAPI/CAPA workload cluster (one kubeadm control plane plus dedicated VPS pools:
+`t3.micro` gateway/inventory/payments micro VPS with one app pod each, and a `t3.small`
+platform node for NGF/CoreDNS/metrics-server/Prometheus) is created by the manifests in
+`infra/aws/capi` using the outputs produced here.
 
 **The user runs all AWS provisioning.** This module was written and validated
 statically/locally only (no `terraform plan`/`apply` against AWS was run for
@@ -34,6 +35,8 @@ this revision).
   |  HAProxy *:443  TLS termination          |                |  EIP + instance role |
   |    cert: /etc/haproxy/certs/api.pem      |                |  (Admin + SSM)       |
   |    -> all workload nodes :30080          |                |                      |
+  |    basic auth on /ops*, /api/ops* only   |                |  ops creds generated |
+  |    (user ops, random; other routes open) |                |  at first boot       |
   |  HAProxy *:80   ACME HTTP-01 webroot     |                |  K3s (CAPI mgmt)     |
   |    + 301 redirect to HTTPS               |                |    API 127.0.0.1:6444|
   |  HAProxy *:6443 -> control-plane :6443   |                |  certbot + LE cert   |
@@ -49,7 +52,7 @@ this revision).
           |    service pools t3.micro x86_64: gateway-md 1-2 | inventory-md 1-2 |      |
           |                                  payments-md 1-2                           |
           |    platform pool t3.small 1-1: NGF controller/data plane, CoreDNS,        |
-          |                                metrics-server, cert-generator              |
+          |                                metrics-server, Prometheus, cert-generator   |
           |  app pods select their pool via nodeSelector; NGINX Gateway Fabric         |
           |  NodePort :30080 on every node                                            |
           |  All nodes use WORKLOAD_SECURITY_GROUP_ID                                 |
@@ -62,15 +65,20 @@ this revision).
           +---------------------------------------------------------------------------+
 ~~~
 
-The static storefront on GitHub Pages calls `https://<API_HOSTNAME>/api/...`
+The React storefront on GitHub Pages calls `https://<API_HOSTNAME>/api/...`
 directly. Browsers verify the Let's Encrypt certificate for `API_HOSTNAME`;
-CORS on the gateway allows `GITHUB_PAGES_ORIGIN`.
+CORS on the gateway allows `GITHUB_PAGES_ORIGIN`. The React ops dashboard at
+`https://<API_HOSTNAME>/ops/` and its `/api/ops/*` endpoints share that origin and
+sit behind HAProxy Basic Auth; GitHub Pages `/ops` redirects to the API origin because
+Pages cannot enforce server-side auth. `/` storefront and other `/api/*` routes stay
+public.
 
 ### Traffic flows
 
 | Flow | Path | Notes |
 |------|------|-------|
 | Storefront -> API | Browser -> `https://<API_HOSTNAME>:443` -> HAProxy TLS termination -> all workload nodes `<InternalIP>:30080` (NGF NodePort) -> ecommerce-gateway -> gRPC services | TLS >= 1.2, HTTP/2 + HTTP/1.1 via ALPN. Manager SG allows 443 from `0.0.0.0/0`. |
+| Ops dashboard -> API | Browser `https://<API_HOSTNAME>/ops/` (HTTP Basic Auth) -> HAProxy -> NGF -> gateway React SPA/assets + `/api/ops/{overview,metrics,logs}` | Only `/ops*` and `/api/ops*` require Basic Auth. Credentials: `/etc/haproxy/ops-basic-auth.env` on the manager (root 0600, generated once at bootstrap, user `ops` + 128-bit random password); `aws-up.sh` copies them to gitignored `infra/aws/generated/ops-basic-auth.txt`. Never in Terraform state/outputs. |
 | ACME HTTP-01 | Let's Encrypt -> `http://<API_HOSTNAME>/.well-known/acme-challenge/<token>` -> HAProxy `:80` -> local `acme-webroot` helper (127.0.0.1:8080) -> `/var/www/certbot` | All other HTTP paths get a `301` to `https://<host><request-uri>` (same path and query). Manager SG allows 80 from `0.0.0.0/0`. |
 | Workload control plane API | CAPI controllers / kubeadm / kubelet -> internal classic ELB `ecommerce-workload-apiserver` (CAPA-created, scheme internal, workload SG, DNS in `Cluster.spec.controlPlaneEndpoint`) -> control-plane machine `:6443` | TLS is terminated by the workload kube-apiserver. The ELB is required by CAPA's kubeadm control plane and resolves to private IPs inside the VPC; 6443 is not open to 0.0.0.0/0. |
 | Manager local access to the EIP | CAPI controller pods -> `<MANAGER_PUBLIC_DNS>` -> EIP. The EIP is added to `lo` on the manager, so local connections stay local and hit HAProxy | Avoids relying on an internet hairpin; pods do not read the manager's `/etc/hosts`. Also lets the manager curl `https://<API_HOSTNAME>/` locally (sslip.io resolves to the EIP, which is local). |
@@ -238,8 +246,10 @@ All rules are managed as `aws_vpc_security_group_ingress_rule` /
 - egress all
 
 Notes:
-- :80 and :443 are intentionally public because the storefront is a static site
-  on GitHub Pages (no same-origin proxy) and Let's Encrypt must reach port 80.
+- :80 and :443 are intentionally public because the React storefront is a static
+  site on GitHub Pages (no same-origin proxy), the ops dashboard at `/ops/` needs
+  the same origin as `/api/ops/*` behind basic auth, and Let's Encrypt must reach
+  port 80.
   :22 and :6443 remain restricted to `admin_cidr`; nothing else is open.
 - If you want a narrower :80/:443 exposure, restrict those two rules to the
   storefront's egress range and Let's Encrypt validation ranges (not done here;

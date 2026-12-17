@@ -331,6 +331,48 @@ run "user_tfvars_like_budget_zero" {
 }
 
 # ---------------------------------------------------------------------------
+# Ops dashboard basic auth: HAProxy userlist/auth rules and credential plumbing
+# are embedded in the manager user-data. No credentials are exported by Terraform.
+# ---------------------------------------------------------------------------
+run "ops_basic_auth_contract" {
+  command = apply
+
+  assert {
+    condition = alltrue([
+      for snippet in [
+        "userlist ops_users",
+        "user $${OPS_AUTH_USER} insecure-password '$${OPS_AUTH_PASSWORD}'",
+        "acl ops_path path_beg /ops /api/ops",
+        "acl ops_auth_ok http_auth(ops_users)",
+        "http-request auth realm \"Northstar Ops\" if ops_path !ops_auth_ok",
+      ] : strcontains(local.manager_user_data, snippet)
+    ])
+    error_message = "HAProxy must declare the ops_users userlist populated from OPS_AUTH_USER/OPS_AUTH_PASSWORD and require HTTP Basic Auth for /ops and /api/ops only."
+  }
+
+  assert {
+    condition = alltrue([
+      for snippet in [
+        "/etc/haproxy/ops-basic-auth.env",
+        "openssl rand -hex 16",
+        "envsubst '$${OPS_AUTH_USER} $${OPS_AUTH_PASSWORD}'",
+      ] : strcontains(local.manager_user_data, snippet)
+    ])
+    error_message = "Bootstrap must generate ops basic-auth credentials once into /etc/haproxy/ops-basic-auth.env and haproxy-sync.sh must substitute them with envsubst."
+  }
+
+  assert {
+    condition     = strcontains(local.manager_user_data, "chmod 0600 \"$tmp\"") && length(regexall("http-request auth realm", local.manager_user_data)) == 1
+    error_message = "The rendered HAProxy config (which contains the plaintext ops password) must be root-only 0600 and carry exactly one auth rule for the HTTPS frontend."
+  }
+
+  assert {
+    condition     = !strcontains(local.aws_outputs_env, "OPS_AUTH") && !strcontains(local.aws_outputs_env, "ops-basic-auth")
+    error_message = "Ops basic-auth credentials must never be exposed through Terraform outputs or aws-outputs.env."
+  }
+}
+
+# ---------------------------------------------------------------------------
 # Let's Encrypt requires a contact email: both acme_email and
 # budget_alert_email empty must fail the plan with a clear precondition error.
 # ---------------------------------------------------------------------------
