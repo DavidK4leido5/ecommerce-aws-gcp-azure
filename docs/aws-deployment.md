@@ -531,7 +531,7 @@ node infra/qa/aws-watch.mjs --duration 900
 ```
 
 ```powershell
-$API = ((Get-Content .\infra\aws\generated\aws-outputs.env | Select-String '^API_BASE_URL=').Line -split '=', 2)[1]
+$API = ((Get-Content .\infra\aws\generated\aws-outputs.env | Select-String '^\s*(?:export\s+)?API_BASE_URL=').Line -split '=', 2)[1].Trim().Trim([char]34).Trim([char]39).TrimEnd('/')
 powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -BaseUrl $API -Mode products -PeakVus 160 -ThinkTimeMs 50 -HoldSeconds 360 -CheckoutRate 0
 ```
 

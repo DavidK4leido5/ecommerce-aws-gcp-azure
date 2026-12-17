@@ -83,11 +83,13 @@ if ($WatchSeconds -le 0) { $WatchSeconds = $HoldSeconds + 420 }
 
 $apiUrl = ''
 if (Test-Path -LiteralPath $outputsFile) {
-    $apiLine = Select-String -Path $outputsFile -Pattern '^API_BASE_URL=' | Select-Object -First 1
+    # aws-outputs.env is shell-sourceable: lines look like "export API_BASE_URL='https://...'".
+    $apiLine = Select-String -Path $outputsFile -Pattern '^\s*(?:export\s+)?API_BASE_URL=' | Select-Object -First 1
     if ($apiLine) {
-        $apiUrl = (($apiLine.Line -split '=', 2)[1]).Trim().Trim([char]34).Trim([char]39)
+        $apiUrl = (($apiLine.Line -split '=', 2)[1]).Trim().Trim([char]34).Trim([char]39).TrimEnd('/')
     }
 }
+if (-not $apiUrl -and $env:API_BASE_URL) { $apiUrl = $env:API_BASE_URL.Trim().TrimEnd('/') }
 
 Write-Host '=============================================================='
 Write-Host ' Northstar AWS live test sequence'

@@ -51,7 +51,7 @@ Set the API URL once in PowerShell. `aws-up.sh` writes the generated outputs and
 
 ```powershell
 Set-Location C:\Users\Dev\Desktop\Dev\ecommerce-aws-gcp-azure
-$API = ((Get-Content .\infra\aws\generated\aws-outputs.env | Select-String '^API_BASE_URL=').Line -split '=', 2)[1]
+$API = ((Get-Content .\infra\aws\generated\aws-outputs.env | Select-String '^\s*(?:export\s+)?API_BASE_URL=').Line -split '=', 2)[1].Trim().Trim([char]34).Trim([char]39).TrimEnd('/')
 ```
 
 Run the steps in order. Total test window after the backend is up is roughly 15 to 20 minutes; the 6-minute load hold plus scale-in wait is most of it.
