@@ -6,7 +6,7 @@
 # Installed by default from install-addons.sh (unless --without-cluster-autoscaler);
 # run this standalone to reinstall or refresh the Secret after rotating the kubeconfig.
 # The autoscaler runs in the manager cluster and scales the CAPI MachineDeployments in
-# namespace capi (gateway-md 1-2, inventory-md 1-2, payments-md 1-1, platform-md 1-1) using the workload
+# namespace capi (gateway-md 1-2, inventory-md 1-2, payments-md 1-2, platform-md 1-1) using the workload
 # kubeconfig mounted from Secret 'workload-kubeconfig'. Image v1.35.3 is the open-source
 # Kubernetes Cluster Autoscaler (kubernetes/autoscaler, Apache-2.0), not an AWS-managed
 # service; it creates/terminates EC2 workers through CAPA. See

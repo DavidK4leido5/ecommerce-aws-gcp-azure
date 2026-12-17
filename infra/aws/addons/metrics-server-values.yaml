@@ -2,7 +2,7 @@
 # kubeadm kubelets serve self-signed certificates, so metrics-server must skip TLS
 # verification against the kubelet (same setting as the local Docker Desktop stack).
 # Without metrics the HPAs in infra/k8s/base/hpa.yaml report <unknown> targets.
-# Runs on the platform micro VPS (label ecommerce.microservice=platform) so service nodes
+# Runs on the platform node (t3.small, label ecommerce.microservice=platform) so service nodes
 # stay dedicated to their microservice.
 args:
   - --kubelet-insecure-tls

@@ -1,0 +1,45 @@
+# AWS-only HPA for payments. The local base keeps payments fixed at 1 replica.
+# Together with the required podAntiAffinity in ../kustomization.yaml and payments-md 1-2,
+# a second payments pod only runs once CAPA has added a second payments t3.micro VPS.
+# Same 60% CPU-of-request target and fast demo behavior as gateway-hpa / inventory-hpa
+# in infra/k8s/base/hpa.yaml; requests/limits (500m / 1000m) are raised by the overlay.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: payments-hpa
+  namespace: ecommerce
+  labels:
+    app.kubernetes.io/name: payments
+    app.kubernetes.io/part-of: ecommerce
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: payments
+  minReplicas: 1
+  maxReplicas: 2
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      selectPolicy: Max
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 15
+        - type: Pods
+          value: 1
+          periodSeconds: 15
+    scaleDown:
+      stabilizationWindowSeconds: 45
+      selectPolicy: Max
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 30

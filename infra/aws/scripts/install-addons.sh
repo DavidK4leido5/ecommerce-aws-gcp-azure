@@ -77,6 +77,14 @@ kube_workload wait --for=condition=Ready nodes --all --timeout=480s
 kube_workload get nodes -o wide
 kube_workload get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.providerID}{"\t"}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}'
 
+# --- 2b. Pin CoreDNS to the platform node ----------------------------------------
+# One app pod per service VPS: keep the shared system/add-on pods (NGF, metrics-server,
+# CoreDNS) on platform-md. kubeadm created CoreDNS without a nodeSelector, so merge one
+# in; this rolls CoreDNS onto the platform node (t3.small) and is idempotent.
+log "pinning CoreDNS to platform VPS (nodeSelector ecommerce.microservice=platform)..."
+kube_workload -n kube-system patch deployment coredns --type merge -p '{"spec":{"template":{"spec":{"nodeSelector":{"ecommerce.microservice":"platform"}}}}}'
+kube_workload -n kube-system rollout status deployment/coredns --timeout=180s
+
 # --- 3. Gateway API CRDs ----------------------------------------------------------
 GW_API_MANIFEST="${ADDONS_CACHE}/gateway-api-${GATEWAY_API_VERSION}-standard-install.yaml"
 fetch_pinned "https://github.com/kubernetes-sigs/gateway-api/releases/download/${GATEWAY_API_VERSION}/standard-install.yaml" "${GW_API_MANIFEST}" "${GATEWAY_API_SHA256}"
@@ -133,6 +141,6 @@ log "  Gateway API          : ${GATEWAY_API_VERSION}"
 log "  NGINX Gateway Fabric : ${NGF_CHART_VERSION} (NodePort 30080, NGF_NAMESPACE=${NGF_NAMESPACE})"
 log "  metrics-server       : chart ${METRICS_SERVER_CHART_VERSION}"
 if [ "${WITH_AUTOSCALER}" -eq 1 ]; then
-  log "  Cluster Autoscaler   : v1.35.3 on the manager cluster (pools gateway-md 1-2, inventory-md 1-2, payments-md 1-1, platform-md 1-1)"
+  log "  Cluster Autoscaler   : v1.35.3 on the manager cluster (pools gateway-md 1-2, inventory-md 1-2, payments-md 1-2, platform-md 1-1; 1 app pod per micro VPS)"
 fi
 log "Next: infra/aws/scripts/init-rds.sh"

@@ -10,7 +10,8 @@
 #   KUBERNETES_VERSION=v1.35.7          workload K8s version (CAPI v1.15 supports 1.32-1.37;
 #                                        CAPA v2.13.1 publishes Ubuntu 24.04 AMIs for 1.34-1.36)
 #   CONTROL_PLANE_MACHINE_TYPE=t3.small    # default; Free Tier eligible x86_64 (CAPA AMIs are x86_64 only)
-#   WORKER_MACHINE_TYPE=t3.micro             # micro VPS per pool (x86_64, Free Tier eligible)
+#   WORKER_MACHINE_TYPE=t3.micro             # service micro VPS pools (x86_64, Free Tier eligible)
+#   PLATFORM_MACHINE_TYPE=t3.small           # platform pool (NGF/CoreDNS/metrics-server), 2 GiB
 #   GATEWAY_MD_REPLICAS=1  INVENTORY_MD_REPLICAS=1  PAYMENTS_MD_REPLICAS=1  PLATFORM_MD_REPLICAS=1
 #   OUTPUT_DIR=<repo>/infra/aws/generated/capi-rendered
 set -euo pipefail
@@ -39,6 +40,7 @@ require_cmd envsubst
 KUBERNETES_VERSION="${KUBERNETES_VERSION:-v1.35.7}"
 CONTROL_PLANE_MACHINE_TYPE="${CONTROL_PLANE_MACHINE_TYPE:-t3.small}"
 WORKER_MACHINE_TYPE="${WORKER_MACHINE_TYPE:-t3.micro}"
+PLATFORM_MACHINE_TYPE="${PLATFORM_MACHINE_TYPE:-t3.small}"
 GATEWAY_MD_REPLICAS="${GATEWAY_MD_REPLICAS:-1}"
 INVENTORY_MD_REPLICAS="${INVENTORY_MD_REPLICAS:-1}"
 PAYMENTS_MD_REPLICAS="${PAYMENTS_MD_REPLICAS:-1}"
@@ -71,10 +73,10 @@ TEMPLATE="${REPO_ROOT}/infra/aws/capi/templates/cluster.yaml.tpl"
 mkdir -p "${OUTPUT_DIR}"
 RENDERED="${OUTPUT_DIR}/cluster.yaml"
 
-SUBST_VARS='${AWS_REGION}${VPC_ID}${PUBLIC_SUBNETS_YAML}${SSH_KEY_NAME}${WORKLOAD_SECURITY_GROUP_ID}${MANAGER_PUBLIC_IP}${MANAGER_PUBLIC_DNS}${MANAGER_PRIVATE_IP}${KUBERNETES_VERSION}${CONTROL_PLANE_MACHINE_TYPE}${WORKER_MACHINE_TYPE}${GATEWAY_MD_REPLICAS}${INVENTORY_MD_REPLICAS}${PAYMENTS_MD_REPLICAS}${PLATFORM_MD_REPLICAS}'
+SUBST_VARS='${AWS_REGION}${VPC_ID}${PUBLIC_SUBNETS_YAML}${SSH_KEY_NAME}${WORKLOAD_SECURITY_GROUP_ID}${MANAGER_PUBLIC_IP}${MANAGER_PUBLIC_DNS}${MANAGER_PRIVATE_IP}${KUBERNETES_VERSION}${CONTROL_PLANE_MACHINE_TYPE}${WORKER_MACHINE_TYPE}${PLATFORM_MACHINE_TYPE}${GATEWAY_MD_REPLICAS}${INVENTORY_MD_REPLICAS}${PAYMENTS_MD_REPLICAS}${PLATFORM_MD_REPLICAS}'
 export AWS_REGION VPC_ID PUBLIC_SUBNETS_YAML SSH_KEY_NAME WORKLOAD_SECURITY_GROUP_ID \
   MANAGER_PUBLIC_IP MANAGER_PUBLIC_DNS MANAGER_PRIVATE_IP KUBERNETES_VERSION \
-  CONTROL_PLANE_MACHINE_TYPE WORKER_MACHINE_TYPE \
+  CONTROL_PLANE_MACHINE_TYPE WORKER_MACHINE_TYPE PLATFORM_MACHINE_TYPE \
   GATEWAY_MD_REPLICAS INVENTORY_MD_REPLICAS PAYMENTS_MD_REPLICAS PLATFORM_MD_REPLICAS
 
 envsubst "${SUBST_VARS}" < "${TEMPLATE}" > "${RENDERED}.tmp"
@@ -93,7 +95,8 @@ log "  vpc / subnets  : ${VPC_ID} / ${PUBLIC_SUBNET_IDS}"
 log "  endpoint       : CAPA-managed internal classic ELB (AWSCluster sets controlPlaneEndpoint; manager HAProxy :6443 remains an admin path)"
 log "  kubernetes     : ${KUBERNETES_VERSION}"
 log "  control plane  : 1 x ${CONTROL_PLANE_MACHINE_TYPE} (${KUBERNETES_VERSION}, public subnet)"
-log "  micro VPS pools: gateway-md=${GATEWAY_MD_REPLICAS} (1-2), inventory-md=${INVENTORY_MD_REPLICAS} (1-2), payments-md=${PAYMENTS_MD_REPLICAS} (1-1), platform-md=${PLATFORM_MD_REPLICAS} (1-1) x ${WORKER_MACHINE_TYPE}"
-log "  placement      : each pool's nodes carry node-label ecommerce.microservice=<pool>; app pods use nodeSelector (AWS overlay)"
+log "  service pools   : gateway-md=${GATEWAY_MD_REPLICAS} (1-2), inventory-md=${INVENTORY_MD_REPLICAS} (1-2), payments-md=${PAYMENTS_MD_REPLICAS} (1-2) x ${WORKER_MACHINE_TYPE}"
+log "  platform pool   : platform-md=${PLATFORM_MD_REPLICAS} (1-1) x ${PLATFORM_MACHINE_TYPE} (NGF, CoreDNS, metrics-server)"
+log "  placement       : pool nodes carry node-label ecommerce.microservice=<pool>; app pods use nodeSelector + required podAntiAffinity (1 app pod per VPS, AWS overlay)"
 log "  security group : ${WORKLOAD_SECURITY_GROUP_ID} (all CAPA roles via overrides)"
 log "Next: infra/aws/scripts/apply-cluster.sh"

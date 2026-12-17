@@ -7,8 +7,9 @@ generated `aws-outputs.env` consumed by capi-dev's scripts. There is no CDN or
 managed TLS front door: the manager terminates TLS on `:443` for the API
 hostname, serves the ACME HTTP-01 challenge on `:80`, and passes the workload
 Kubernetes API through on `:6443`. The CAPI/CAPA workload cluster (one kubeadm
-control plane plus dedicated `t3.micro` micro VPS pools: gateway, inventory, payments
-and platform) is created by the manifests in `infra/aws/capi` using the outputs produced here.
+control plane plus dedicated VPS pools: `t3.micro` gateway/inventory/payments micro VPS
+with one app pod each, and a `t3.small` platform node for NGF/CoreDNS/metrics-server) is
+created by the manifests in `infra/aws/capi` using the outputs produced here.
 
 **The user runs all AWS provisioning.** This module was written and validated
 statically/locally only (no `terraform plan`/`apply` against AWS was run for
@@ -44,10 +45,13 @@ this revision).
           +--------v--------------------------------------------------v-------v-------+
           |  CAPI/CAPA workload cluster (created by capi-dev, infra/aws/capi)         |
           |  1x control plane t3.small x86_64 (kubeadm, :6443)                        |
-          |  dedicated micro VPS pools (t3.micro x86_64, labelled per pool):          |
-          |    gateway-md 1-2 | inventory-md 1-2 | payments-md 1-1 | platform-md 1-1 |
-          |  gateway/inventory/payments pods pinned by nodeSelector; NGF/metrics on    |
-          |  platform-md; NGINX Gateway Fabric NodePort :30080 on every node           |
+          |  dedicated VPS pools, one app pod per micro VPS (required anti-affinity): |
+          |    service pools t3.micro x86_64: gateway-md 1-2 | inventory-md 1-2 |      |
+          |                                  payments-md 1-2                           |
+          |    platform pool t3.small 1-1: NGF controller/data plane, CoreDNS,        |
+          |                                metrics-server, cert-generator              |
+          |  app pods select their pool via nodeSelector; NGINX Gateway Fabric         |
+          |  NodePort :30080 on every node                                            |
           |  All nodes use WORKLOAD_SECURITY_GROUP_ID                                 |
           +--------------------------------+------------------------------------------+
                                            | 5432 (private)
@@ -477,19 +481,19 @@ Behaviour:
 ## 8. Cost estimate (ap-southeast-1, on-demand, USD, approx.)
 
 Based on AWS Price List data for ap-southeast-1 (December 2026) and the default
-sizing (1x t4g.small arm64 manager + 1x t3.small x86_64 control plane + 4x t3.micro
-x86_64 workers: one micro VPS each for gateway, inventory, payments and a shared
-platform pool). All three EC2 instance types are Free Tier eligible; t4g.medium is
-optional on a Paid plan for the manager. The workload nodes use x86_64 t3.micro/t3.small
-because CAPA's Ubuntu 24.04 AMIs (owner 819546954734) are published for x86_64 only; the
-manager uses a Canonical arm64 AMI. Prices are approximate and exclude taxes/credits;
+sizing (1x t4g.small arm64 manager + 1x t3.small x86_64 control plane + 3x t3.micro
+x86_64 service micro VPS + 1x t3.small x86_64 platform node). All three EC2 instance
+types are Free Tier eligible; t4g.medium is optional on a Paid plan for the manager. The
+workload nodes use x86_64 t3.micro/t3.small because CAPA's Ubuntu 24.04 AMIs (owner
+819546954734) are published for x86_64 only; the manager uses a Canonical arm64 AMI. Prices are approximate and exclude taxes/credits;
 verify in the AWS Pricing Calculator before applying.
 
 | Item | Basis | Monthly (approx.) |
 |---|---|---|
 | Manager EC2 t4g.small (arm64) | $0.0212/hr x 730 | $15.48 |
 | Workload control plane t3.small (x86_64) | $0.0228/hr x 730 | $16.64 |
-| Workload workers 4x t3.micro (x86_64) | $0.0114/hr x 730 x 4 | $33.29 |
+| Workload service micro VPS 3x t3.micro (x86_64) | $0.0114/hr x 730 x 3 | $24.97 |
+| Workload platform node 1x t3.small (x86_64) | $0.0228/hr x 730 | $16.64 |
 | EBS gp3 (manager 30 GB + 5 nodes x 20 GB = 130 GB) | ~$0.096/GB-mo | $12.48 |
 | RDS db.t4g.micro PostgreSQL Single-AZ | $0.025/hr x 730 | $18.25 |
 | RDS gp3 storage 20 GB | ~$0.138/GB-mo | $2.76 |
@@ -498,18 +502,18 @@ verify in the AWS Pricing Calculator before applying.
 | Secrets Manager (RDS-managed master secret) | 1 secret | $0.40 |
 | Let's Encrypt certificate, certbot, sslip.io DNS | free | $0.00 |
 | CloudWatch/budget/data transfer | minimal for a demo | ~$0.00-2.00 |
-| **Total full stack** | | **~USD 140-145 / month** |
+| **Total full stack** | | **~USD 150-155 / month** |
 
-That total assumes the baseline 4 micro VPS workers (gateway, inventory, payments, platform). Cluster Autoscaler (installed by default on the manager; see `infra/aws/addons/README.md`) can grow the worker count from 4 to 6 `t3.micro` instances while the cluster is under load: one extra for the gateway pool and one extra for the inventory pool (`gateway-md`/`inventory-md` 1-2; `payments-md`/`platform-md` 1-1). Each extra micro VPS adds roughly USD 14/month on demand while it exists (EC2 ~$8.32, 20 GB gp3 EBS ~$1.92, public IPv4 ~$3.65), so a fully scaled-out cluster costs roughly USD 165-175/month. Scale-in returns to the baseline after load stops.
+That total assumes the baseline 4 workers: 3 service micro VPS (`t3.micro`) + 1 platform node (`t3.small`). One app pod runs per service micro VPS (required anti-affinity). Cluster Autoscaler (installed by default on the manager; see `infra/aws/addons/README.md`) can grow each service pool from 1 to 2 nodes while it is under load: `gateway-md`, `inventory-md`, `payments-md` 1-2; `platform-md` 1-1. Each extra micro VPS adds roughly USD 14/month on demand while it exists (EC2 ~$8.32, 20 GB gp3 EBS ~$1.92, public IPv4 ~$3.65). At full scale-out (3 -> 6 service micro VPS + platform = 7 workers, +3 micro VPS) the cluster costs roughly USD 190-195/month. Scale-in returns to the baseline after load stops.
 
 Budget: default `budget_limit_usd = "100"` with alerts at 80% actual and 100%
-forecasted. The full stack is roughly 140-145/month on-demand (about 165-175 fully
+forecasted. The full stack is roughly 150-155/month on-demand (about 190-195 fully
 scaled out), so treat the alert as an early warning and set a limit that matches your
 tolerance. On a new AWS account using the Free plan, only Free Tier eligible instance
 types can launch; t4g.small, t3.small and t3.micro are eligible while t4g.medium and
 t3.medium are not, which is why the defaults use t4g.small for the manager, t3.small
-for the control plane and t3.micro (x86_64, matching CAPA's AMIs) for the worker
-micro VPS pools. Workload nodes run without swap because kubelet
+for the control plane and platform node, and t3.micro (x86_64, matching CAPA's AMIs)
+for the service micro VPS pools. Workload nodes run without swap because kubelet
 defaults to `failSwapOn=true` (a swapfile stops kubelet from starting). CAPA also creates
 one internal classic ELB for the workload API server (outside Terraform state; included
 in the cost table above). A limit of `0` skips

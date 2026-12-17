@@ -40,13 +40,13 @@ Manager EC2 (K3s v1.36.8+k3s1, arm64, Elastic IP) ------------------------------
              v                                 |
 Workload cluster "ecommerce-workload" (K8s v1.35.7, kubeadm on CAPA Ubuntu 24.04 x86_64 AMIs)
   - 1 control plane  t3.small  ("ecommerce-workload-control-plane")
-  - Dedicated micro VPS pools, each worker t3.micro (2 vCPU, 1 GiB), min 1 at baseline:
-      gateway-md    1-2  label ecommerce.microservice=gateway    gateway pods + migrate-gateway
-      inventory-md  1-2  label ecommerce.microservice=inventory  inventory pods + migrate-inventory
-      payments-md   1-1  label ecommerce.microservice=payments   payments pod + migrate-payments
-      platform-md   1-1  label ecommerce.microservice=platform   NGF controller/data plane, cert-generator, metrics-server
-    (t3.small/t3.micro are x86_64 and Free Tier eligible; CAPA publishes Ubuntu 24.04 AMIs for x86_64 only. No swap: kubelet uses failSwapOn=true.)
-    (App Deployments/Jobs use nodeSelector ecommerce.microservice=<pool>; shared add-ons are pinned to platform-md in infra/aws/addons/*-values.yaml.)
+  - Dedicated VPS pools, ONE APP POD PER VPS (required podAntiAffinity on hostname), min 1 at baseline:
+      gateway-md    1-2  t3.micro (2 vCPU, 1 GiB)  label ecommerce.microservice=gateway    gateway pods + migrate-gateway
+      inventory-md  1-2  t3.micro                  label ecommerce.microservice=inventory  inventory pods + migrate-inventory
+      payments-md   1-2  t3.micro                  label ecommerce.microservice=payments   payments pods + migrate-payments
+      platform-md   1-1  t3.small (2 vCPU, 2 GiB)  label ecommerce.microservice=platform   NGF controller/data plane, cert-generator, CoreDNS, metrics-server
+    (t3.micro/t3.small are x86_64 and Free Tier eligible; CAPA publishes Ubuntu 24.04 AMIs for x86_64 only. No swap: kubelet uses failSwapOn=true.)
+    (App Deployments/Jobs use nodeSelector ecommerce.microservice=<pool>; a required podAntiAffinity per service keeps one app pod per VPS; platform add-ons are pinned in infra/aws/addons/*-values.yaml and CoreDNS is pinned by install-addons.sh.)
   - add-ons: Calico v3.33.1 CNI, AWS CCM v1.35.3 (CRS), Gateway API v1.7.0,
              NGF 2.9.2 (HTTP NodePort 30080, no TLS on the Gateway),
              metrics-server chart 3.14.0, Cluster Autoscaler v1.35.3 (open-source, on the manager)
@@ -80,14 +80,14 @@ Encrypt certificate; HAProxy proxies plain HTTP to NGF on the workload nodes.
 | Cluster API Provider AWS (CAPA) | **v2.13.1** | Latest stable (2026-09-30); metadata declares the v1beta1 contract (built against CAPI v1.13.4); CAPI v1.15.0 clusterctl accepts v1beta1 providers and CAPI v1.15 still serves v1beta1 core/bootstrap/control-plane APIs. CAPA CRDs serve infrastructure.cluster.x-k8s.io/v1beta2. |
 | Manager K3s | **v1.36.8+k3s1** | Terraform/cloud-init pin. K8s v1.36 is inside CAPI v1.15.0's management range v1.34-v1.37 (do not let cloud-init drift to v1.38+). |
 | Workload Kubernetes | **v1.35.7** | Inside CAPI v1.15.0 workload range v1.32-v1.37, available on pkgs.k8s.io (`v1.35`), and in CAPA v2.13.1's AMI inventory (1.34.0-1.34.10, 1.35.0-1.35.7, 1.36.0-1.36.3). Override with `KUBERNETES_VERSION=...` for `render-cluster.sh`; `preflight.sh` checks AMI availability first. |
-| Node OS / AMI | CAPA prebuilt **Ubuntu 24.04 x86_64** | CAPA default lookup: `capa-ami-ubuntu-24.04-v1.35.7-*`, owner `819546954734` (CNCF image-builder account). CAPA publishes these AMIs for **x86_64 only** (no arm64 images exist), so workload nodes use `t3.micro` workers and a `t3.small` control plane, which are Free Tier eligible. AMIs already include containerd/kubeadm/kubelet; no bootstrap package install is needed. The manager stays arm64 `t4g.small` on a Canonical AMI. |
+| Node OS / AMI | CAPA prebuilt **Ubuntu 24.04 x86_64** | CAPA default lookup: `capa-ami-ubuntu-24.04-v1.35.7-*`, owner `819546954734` (CNCF image-builder account). CAPA publishes these AMIs for **x86_64 only** (no arm64 images exist), so workload nodes use `t3.micro` service workers, a `t3.small` platform worker and a `t3.small` control plane, which are Free Tier eligible. AMIs already include containerd/kubeadm/kubelet; no bootstrap package install is needed. The manager stays arm64 `t4g.small` on a Canonical AMI. |
 | CNI | **Calico v3.33.1** | Calico v3.33 is tested against K8s 1.35/1.36/1.37; default pod CIDR 192.168.0.0/16 matches `Cluster.spec.clusterNetwork`; no VPC CIDR overlap (VPC 10.30.0.0/16, services 10.96.0.0/12). |
 | AWS Cloud Controller Manager | **v1.35.3** | External CCM required for `cloud-provider: external` kubelets (see below); image tag matches workload K8s 1.35. Applied once by `ClusterResourceSet` `crs-ccm`. |
 | Gateway API CRDs | **v1.7.0** | Same version exercised locally by `infra/scripts/install-addons.ps1`; required by NGF 2.9.2. |
 | NGINX Gateway Fabric | chart **2.9.2** | Same version as the local stack. Data-plane Service forced to NodePort 30080 with `externalTrafficPolicy: Cluster`; Gateway stays HTTP-only behind HAProxy :443. |
 | API TLS / ACME | **certbot** (Ubuntu package) + Let's Encrypt | Manager bootstrap owns issuance/renewal; HAProxy :443 serves the LE certificate for `API_HOSTNAME`; :80 serves ACME HTTP-01 and redirects to HTTPS. Owned by Terraform/cloud-init, not by these scripts. |
 | metrics-server | chart **3.14.0** | Same version as local; `--kubelet-insecure-tls` because kubeadm kubelet serving certs are self-signed (HPA needs metrics). |
-| Cluster Autoscaler | **v1.35.3** | Open-source `kubernetes/autoscaler` (Apache-2.0, not an AWS-managed service), run on the manager; scales the dedicated CAPI MachineDeployment pools between 4 and 6 `t3.micro` workers (gateway-md 1-2, inventory-md 1-2, payments-md 1-1, platform-md 1-1). MachineDeployments carry `capacity.cluster-autoscaler.kubernetes.io/{cpu,memory,labels}` annotations so the CAPI provider's template nodes match each pod's nodeSelector. Installed by default via `install-addons.sh`; opt out with `--without-cluster-autoscaler`. |
+| Cluster Autoscaler | **v1.35.3** | Open-source `kubernetes/autoscaler` (Apache-2.0, not an AWS-managed service), run on the manager; scales the dedicated CAPI MachineDeployment pools (gateway-md 1-2, inventory-md 1-2, payments-md 1-2, platform-md 1-1): 3 -> 6 service `t3.micro` workers plus one `t3.small` platform node. One app pod per VPS is enforced by required podAntiAffinity, so a 2nd replica is Pending until CA adds a node. MachineDeployments carry `capacity.cluster-autoscaler.kubernetes.io/{cpu,memory,labels}` annotations so the CAPI provider's template nodes match each pod's nodeSelector. Installed by default via `install-addons.sh`; opt out with `--without-cluster-autoscaler`. |
 
 ## Why AWS CCM / providerID is required
 
@@ -162,7 +162,7 @@ API contract with Terraform (already implemented by aws-infra-dev, verify before
   set `create_key_pair=true` + `ssh_public_key_path` to have Terraform create one. The
   same name is attached to the manager and to the CAPI control-plane/worker instances
   (for break-glass SSH; the runbook itself does not require SSH to workload nodes).
-* **Public-only subnets**: all four `AWSMachineTemplate`s set `publicIP: true`.
+* **Public-only subnets**: all five `AWSMachineTemplate`s (control plane, gateway, inventory, payments, platform) set `publicIP: true`.
   CAPA's subnet chooser defaults to `FilterPrivate()` when `publicIP` is unset, which
   would fail with "no subnets available" on a public-only VPC; setting `publicIP: true`
   also explicitly requests a public IP on launch (matching `map_public_ip_on_launch=true`).
@@ -246,7 +246,7 @@ bash infra/aws/scripts/init-rds.sh
 bash infra/aws/scripts/deploy-app.sh
 ```
 
-Cluster Autoscaler is installed by default in step 3 (open-source `kubernetes/autoscaler` on the manager; opt out with `--without-cluster-autoscaler`). To reinstall it or refresh its workload-kubeconfig Secret after rotating the kubeconfig, run `bash infra/aws/scripts/install-cluster-autoscaler.sh`. Requires the workload kubeconfig from step 2. The AWS overlay requests 500m CPU and HPA max 4 for gateway/inventory and pins each service's pods (and migration Job) to its own `t3.micro` pool via `nodeSelector: ecommerce.microservice=<pool>`. One micro VPS fits 3 such pods by requests (3 x 500m within ~1.75 vCPU after Calico); the 4th pod goes Pending, Cluster Autoscaler raises that pool's MachineDeployment (gateway-md or inventory-md 1 -> 2) and CAPA adds a second `t3.micro` for that service. Baseline 4 micro VPS (3 services + platform), max 6. Node scale-out has not yet been exercised live.
+Cluster Autoscaler is installed by default in step 3 (open-source `kubernetes/autoscaler` on the manager; opt out with `--without-cluster-autoscaler`). To reinstall it or refresh its workload-kubeconfig Secret after rotating the kubeconfig, run `bash infra/aws/scripts/install-cluster-autoscaler.sh`. Requires the workload kubeconfig from step 2. The AWS overlay requests 500m CPU and HPA max 2 for all three services (gateway/inventory/payments), pins each service's pods (and migration Job) to its own `t3.micro` pool via `nodeSelector: ecommerce.microservice=<pool>`, and adds required `podAntiAffinity` on `kubernetes.io/hostname` so each VPS runs at most one app pod of that service. When a service's pod CPU exceeds 60% of its 500m request (300m), HPA asks for a 2nd replica; it stays Pending (anti-affinity forbids sharing the first VPS), Cluster Autoscaler raises that pool's MachineDeployment 1 -> 2, and CAPA adds a second `t3.micro` for that service. Baseline: 3 service micro VPS + 1 `t3.small` platform node; max: 6 service micro VPS + platform (4 -> 7 workers). Rolling updates use maxSurge 0 / maxUnavailable 1 so the old pod frees the node first. Node scale-out has not yet been exercised live.
 
 ### What each step does and what to expect
 
@@ -289,8 +289,9 @@ Cluster Autoscaler is installed by default in step 3 (open-source `kubernetes/au
    `infra/aws/generated/capi-rendered/cluster.yaml` with envsubst (fails on unresolved
    placeholders or malformed outputs), then `kubectl apply -f`. Expect CAPA to create:
    1 internal classic ELB (`ecommerce-workload-apiserver`, scheme internal, workload SG),
-   1 control-plane t3.small + 4 worker t3.micro EC2 instances (gateway-md, inventory-md,
-   payments-md, platform-md; x86_64, public IPs, workload SG, Ubuntu 24.04 CAPA AMIs);
+   1 control-plane t3.small + 4 worker EC2 instances: gateway-md, inventory-md and
+   payments-md each 1 x t3.micro, and platform-md 1 x t3.small (x86_64, public IPs,
+   workload SG, Ubuntu 24.04 CAPA AMIs);
    no CAPA-created security groups. Worker nodes register with node label
    `ecommerce.microservice=<gateway|inventory|payments|platform>` from their
    KubeadmConfigTemplate's kubelet `--node-labels`; verify with
@@ -491,7 +492,7 @@ run.
    ServiceAccount patch; add-on installs do not touch app images.
 3. **CAPA AMI availability and architecture**: the lookup is per exact Kubernetes patch
    version, region and architecture. CAPA's Ubuntu 24.04 AMIs are x86_64 only, so the
-   workload nodes use `t3.micro` workers and a `t3.small` control plane; `preflight.sh` requires an x86_64 AMI and prints
+   workload nodes use `t3.micro` service workers, a `t3.small` platform worker and a `t3.small` control plane; `preflight.sh` requires an x86_64 AMI and prints
    alternatives; `KUBERNETES_VERSION` can be overridden without editing templates. If
    you must use arm64 `t4g` nodes, build a custom Ubuntu 24.04 arm64 AMI (image-builder)
    and add the kubeadm/containerd install to `preKubeadmCommands`, or set
@@ -519,22 +520,30 @@ run.
    objects because CAPA v2.13.1 implements the v1beta1 contract. Before upgrading CAPI
    to v1.16, move to a CAPA release implementing the v1beta2 contract and switch the
    Cluster/KCP/MachineDeployment/KubeadmConfigTemplate manifests to v1beta2.
-7. **Cluster Autoscaler** is installed by default (open-source, on the manager) but has
-   not yet been exercised live end to end. It scales MachineDeployments only after
-   HPA-scaled pods stay Pending. The AWS overlay uses 500m CPU requests and HPA max 4
-   for gateway/inventory, pins each app Deployment/Job to its pool with
-   `nodeSelector: ecommerce.microservice=<pool>`, and the MachineDeployment bounds are
-   gateway-md 1-2, inventory-md 1-2, payments-md 1-1, platform-md 1-1 (4 to 6 t3.micro
-   workers). Each MachineDeployment also has `capacity.cluster-autoscaler.kubernetes.io/`
-   annotations: `cpu: 1750m`, `memory: 768Mi`, `labels: ecommerce.microservice=<pool>`.
-   The CAPI provider's scale-up template node needs capacity to be eligible and the
-   labels annotation to match nodeSelector-pinned Pending pods; without the labels
-   annotation it would only see standard arch/os/zone labels and never pick the pool.
+7. **Cluster Autoscaler + one-app-pod-per-VPS** is installed by default (open-source,
+   on the manager) but has not yet been exercised live end to end. It scales
+   MachineDeployments only after HPA-scaled pods stay Pending. The AWS overlay uses 500m
+   CPU requests / 1000m limits and HPA max 2 for each of gateway, inventory and payments
+   (`payments-hpa.yaml` is AWS-only; base local keeps payments at 1). It pins each app
+   Deployment/Job to its pool with `nodeSelector: ecommerce.microservice=<pool>` and adds
+   a required `podAntiAffinity` on `kubernetes.io/hostname` per service, so a 2nd replica
+   cannot share the first VPS and stays Pending. MachineDeployment bounds are
+   gateway-md 1-2, inventory-md 1-2, payments-md 1-2, platform-md 1-1: baseline 3 service
+   `t3.micro` + 1 `t3.small` platform, max 6 service `t3.micro` + platform. Rolling
+   updates use maxSurge 0 / maxUnavailable 1 so the old pod frees the node before the new
+   one schedules (maxSurge 1 with required anti-affinity would deadlock a single-node
+   pool until CA added a node). Each MachineDeployment has
+   `capacity.cluster-autoscaler.kubernetes.io/` annotations: `cpu: 1750m`, `memory: 768Mi`
+   (1600Mi and t3.small for platform), `labels: ecommerce.microservice=<pool>`. The CAPI
+   provider's scale-up template node needs capacity to be eligible and the labels
+   annotation to match nodeSelector-pinned Pending pods; without the labels annotation it
+   would only see standard arch/os/zone labels and never pick the pool.
    `--node-group-auto-discovery=clusterapi:namespace=capi,clusterName=ecommerce-workload`
    and the MD min/max annotations are already in the manifests. Opt out with
-   `--without-cluster-autoscaler` (HPA-only pod scaling). A 1 GiB micro VPS running 3
-   pods plus system daemons is tight on memory; if live load causes OOMKills/evictions
-   before the 4th pod is Pending, tune memory requests/limits or the HPA/pool bounds.
+   `--without-cluster-autoscaler` (HPA-only pod scaling). The per-service max 2 is a cost
+   ceiling: raise both the HPA maxReplicas and the matching MD max-size together. HPA
+   target is 60% of CPU request (300m per pod); adjust in hpa.yaml / payments-hpa.yaml
+   and the overlay if live load shows scaling too early or too late.
 8. **HAProxy sync timing**: backends update every 10s from CAPI Machines' InternalIPs.
    Right after machines appear, `:6443` and `:443` may briefly return 503 until the sync
    tick runs (`sudo systemctl start haproxy-sync.service` forces a refresh).
@@ -547,7 +556,9 @@ run.
     places all workers in the first public subnet (10.30.0.0/24); control-plane failure
     domains may spread across both public subnets. Each pool (gateway/inventory/payments/
     platform) is identified by the node label `ecommerce.microservice=<pool>`, not by AZ;
-    app pods only run in their own pool. This is fine for the demo; add
+    app pods only run in their own pool, one app pod per service VPS thanks to required
+    anti-affinity. CoreDNS is pinned to `platform-md` by `install-addons.sh`; Calico and
+    kube-proxy remain DaemonSets on every node. This is fine for the demo; add
     `failureDomain: ap-southeast-1a/1b` per MD to spread workers.
 
 ## Files

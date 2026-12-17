@@ -8,8 +8,9 @@ The full run order and design rationale live in `infra/aws/capi/README.md`.
 | AWS Cloud Controller Manager (CCM) | v1.35.3 | Not here: embedded as a `ClusterResourceSet` (`crs-ccm`) + ConfigMap in `infra/aws/capi/templates/cluster.yaml.tpl`. Required for Node providerID / uninitialized taint (see README). |
 | Calico CNI | v3.33.1 | Downloaded from the pinned Calico release at install time (sha256 checked), applied with `kubectl apply`. Default pod CIDR 192.168.0.0/16 matches `Cluster.spec.clusterNetwork`. |
 | Gateway API CRDs | v1.7.0 | Downloaded from the pinned Gateway API release (sha256 checked), `standard-install.yaml`, applied before NGF. |
-| NGINX Gateway Fabric | chart 2.9.2 | `helm upgrade --install ngf oci://ghcr.io/nginx/charts/nginx-gateway-fabric --version 2.9.2 -n nginx-gateway --create-namespace -f infra/aws/addons/ngf-values.yaml` against the workload kubeconfig. Controller, data plane and cert-generator are pinned to `ecommerce.microservice=platform` (the `platform-md` micro VPS). |
+| NGINX Gateway Fabric | chart 2.9.2 | `helm upgrade --install ngf oci://ghcr.io/nginx/charts/nginx-gateway-fabric --version 2.9.2 -n nginx-gateway --create-namespace -f infra/aws/addons/ngf-values.yaml` against the workload kubeconfig. Controller, data plane and cert-generator are pinned to `ecommerce.microservice=platform` (the `platform-md` node, `t3.small`). |
 | metrics-server | chart 3.14.0 | Helm chart in `kube-system` with `infra/aws/addons/metrics-server-values.yaml` (`args: [--kubelet-insecure-tls]`; kubeadm kubelet serving certs are self-signed). Exposes `metrics.k8s.io` for HPAs and `kubectl top`; pinned to `ecommerce.microservice=platform`. |
+| CoreDNS | kubeadm default | Created by kubeadm without a nodeSelector. `install-addons.sh` patches Deployment `kube-system/coredns` to `ecommerce.microservice=platform` and waits for its rollout, so DNS runs on the `t3.small` platform node instead of a service micro VPS. |
 | Cluster Autoscaler | v1.35.3 | Installed **by default** by `install-addons.sh` -> `install-cluster-autoscaler.sh` (opt out with `--without-cluster-autoscaler`). Open-source `kubernetes/autoscaler` (Apache-2.0) running on the **manager** cluster (namespace `cluster-autoscaler`) with the CAPI cloud provider; scales MachineDeployments in `capi` so CAPA adds/removes EC2 workers. |
 
 ## NGF NodePort pinning (`ngf-values.yaml`)
@@ -26,10 +27,13 @@ The base manifests define Gateway `ecommerce-gateway` (GatewayClass `nginx`, HTT
   manager HAProxy health-check and route to every workload node's `:30080`.
 * `nginxGateway.nodeSelector`, `nginx.pod.nodeSelector` (rendered into the NginxProxy
   data-plane pod spec) and `certGenerator.nodeSelector` all select
-  `ecommerce.microservice: platform`, so every shared add-on pod runs on `platform-md`
-  and the three service micro VPS pools stay dedicated to their microservice pods
-  (gateway/inventory/payments). Calico and kube-proxy are DaemonSets on every node; AWS
-  CCM runs on the control plane.
+  `ecommerce.microservice: platform`, so these shared add-on pods run on `platform-md`
+  (`t3.small`, 2 vCPU / 2 GiB). `install-addons.sh` also pins CoreDNS there. The three
+  service micro VPS pools stay dedicated to their single microservice app pod
+  (gateway/inventory/payments). Calico and kube-proxy remain DaemonSets on every node;
+  AWS CCM runs on the control plane. Platform is sized `t3.small` because NGF carries all
+  inbound API traffic and shares the node with CoreDNS, metrics-server and the NGF
+  controller; 1 GiB was judged too tight.
 
 The API is **self-hosted HTTPS directly on the manager** (no CDN):
 
@@ -73,35 +77,41 @@ The API is **self-hosted HTTPS directly on the manager** (no CDN):
 * Node-group bounds come from annotations already present on the MachineDeployments in
   `infra/aws/capi/templates/cluster.yaml.tpl`:
   `cluster.x-k8s.io/cluster-api-autoscaler-node-group-min-size` / `-max-size`
-  (gateway-md 1-2, inventory-md 1-2, payments-md 1-1, platform-md 1-1).
+  (gateway-md 1-2, inventory-md 1-2, payments-md 1-2, platform-md 1-1).
 * Each MachineDeployment also carries
   `capacity.cluster-autoscaler.kubernetes.io/{cpu,memory,labels}` annotations
-  (`1750m`, `768Mi`, `ecommerce.microservice=<pool>`). The CAPI provider builds its
-  scale-up template node from these annotations and existing node labels. The labels
-  annotation is required for nodeSelector matching: standard node labels extracted by
-  the provider do not include `ecommerce.microservice`, so without it a Pending
-  gateway/inventory pod would not select any pool to grow.
-* CA only scales nodes when pods are Pending due to insufficient resources; HPA does
-  the pod-level scaling first. The AWS overlay (`infra/k8s/overlays/aws/kustomization.yaml`)
-  raises gateway/inventory CPU requests to `500m` and limits to `1000m`, sets their HPA
-  `maxReplicas` to `4` at 60% CPU, and adds `nodeSelector: ecommerce.microservice=<pool>`
-  to each app Deployment and migration Job; `payments` stays at 1 pod. Each worker is a
-  `t3.micro` (2 vCPU, 1 GiB). After Calico's 250m request, ~1.75 vCPU is free for app
-  pods, so one gateway or inventory micro VPS fits 3 pods at 500m requests (1500m); the
-  4th pod (2000m total) stays Pending. CA matches the Pending pod's nodeSelector to the
-  pool using the annotations above and bumps that MachineDeployment (gateway-md or
-  inventory-md 1 -> 2); CAPA launches a second `t3.micro` only for that service. At peak,
-  workers range from 4 to 6 micro VPS (3 services + platform baseline, +1 gateway, +1
-  inventory). After load stops, HPAs return to 1/1 and CA drains/removes the extra pool
-  node after ~2 minutes. Locally the base manifest stays at 100m requests, HPA max 2/3,
-  with no nodeSelectors. A 1 GiB worker running 3 pods plus system processes is tight on
-  memory; first live tuning may adjust requests/limits or HPA bounds.
+  (`1750m`, `768Mi` for service pools; `1750m`, `1600Mi` for `platform-md`;
+  `ecommerce.microservice=<pool>`). The CAPI provider builds its scale-up template node
+  from these annotations and existing node labels. The labels annotation is required for
+  nodeSelector matching: standard node labels extracted by the provider do not include
+  `ecommerce.microservice`, so without it a Pending gateway/inventory/payments pod would
+  not select any pool to grow.
+* **One app pod per VPS:** the AWS overlay (`infra/k8s/overlays/aws/kustomization.yaml`)
+  adds a required `podAntiAffinity` on `kubernetes.io/hostname` for gateway, inventory
+  and payments. A second replica of the same service cannot share the first micro VPS,
+  even though that node still has spare CPU, so it stays Pending and CA must add a node.
+  Rolling updates use `maxSurge: 0, maxUnavailable: 1` there: with maxSurge 1, required
+  anti-affinity would leave the replacement pod Pending on a one-node pool until CA
+  added a node.
+* **HPAs:** the overlay raises gateway/inventory/payments CPU requests to `500m` and
+  limits to `1000m`; gateway and inventory HPA `maxReplicas` become `2` at 60% CPU, and
+  `payments-hpa.yaml` adds the payments HPA (min 1, max 2, 60% CPU). Payments is no longer
+  fixed at 1 on AWS. At 60% of the 500m request (300m average CPU), HPA asks for a 2nd
+  replica of that service; anti-affinity keeps it Pending; CA matches its nodeSelector
+  to the right pool using the annotations above and raises gateway-md, inventory-md or
+  payments-md 1 -> 2; CAPA launches a second `t3.micro` for that service only. Baseline:
+  3 service micro VPS + 1 platform `t3.small`; max: 6 service micro VPS + platform
+  (4 -> 7 workers). Per-service max 2 is a cost ceiling: raise both the HPA maxReplicas
+  and the matching MachineDeployment max-size together. After load stops, HPAs return
+  to 1 and CA drains/removes the now-empty node after ~2 minutes. Locally the base
+  manifest stays at 100m requests, HPA max 2/3, payments fixed at 1, with no
+  nodeSelectors or anti-affinity.
 * Opt out: re-run `install-addons.sh --without-cluster-autoscaler` (or omit/delete the
   Deployment); the MachineDeployment annotations are harmless without CA. Remove the
   Deployment manually if an older run installed it: `kubectl -n cluster-autoscaler delete deployment cluster-autoscaler`.
-* Not yet exercised live end to end (dedicated micro VPS layout and node scale-out are
-  statically validated only); `install-addons.sh --without-cluster-autoscaler` reverts to
-  HPA-only pod scaling.
+* Not yet exercised live end to end (one-pod-per-VPS layout, CoreDNS pinning, payments HPA
+  and node scale-out are statically validated only); `install-addons.sh
+  --without-cluster-autoscaler` reverts to HPA-only pod scaling.
 
 ## Version sources
 

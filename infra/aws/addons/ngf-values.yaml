@@ -11,7 +11,7 @@
 # proxies to every workload node's :30080. HAProxy :80 only handles ACME HTTP-01 and
 # redirects to HTTPS. There is no CDN in front of HAProxy and no TLS listener on the Gateway.
 #
-# Dedicated platform micro VPS: the controller, cert-generator Job and NGF data plane all run
+# Dedicated platform node (t3.small, 2 GiB): the controller, cert-generator Job and NGF data plane all run
 # on the platform-md node (label ecommerce.microservice=platform) so the three microservice
 # micro VPS pools stay reserved for gateway/inventory/payments pods.
 nginx:

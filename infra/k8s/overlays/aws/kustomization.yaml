@@ -24,6 +24,8 @@ kind: Kustomization
 # use this overlay.
 resources:
   - ../../base
+  # AWS-only: payments gets the same CPU HPA as gateway/inventory (local keeps payments at 1).
+  - payments-hpa.yaml
 
 # Build-stamped :latest images are pulled on every pod start / migration run.
 images:
@@ -79,9 +81,16 @@ patches:
           name: CORS_ORIGINS
           value: https://davidk4leido5.github.io
 
-  # Dedicated micro VPS pools: gateway pods only on gateway-md nodes, inventory pods only on
-  # inventory-md, payments pod only on payments-md (platform add-ons are pinned by Helm
-  # values). This makes each microservice's EC2 autoscaling pool deterministic.
+  # Dedicated VPS pools with ONE APP POD PER VPS (AWS only):
+  #   - each service's pods run only on its own pool's nodes (nodeSelector), and
+  #   - a required podAntiAffinity on kubernetes.io/hostname stops a second replica of the
+  #     same microservice from sharing the first VPS.
+  # HPA adds a 2nd replica -> it stays Pending (anti-affinity blocks the only pool node) ->
+  # Cluster Autoscaler matches the pod's nodeSelector via the MachineDeployment capacity/
+  # labels annotations and raises that pool's replica count 1 -> 2 -> CAPA launches one more
+  # t3.micro, labelled with that service's pool, and the 2nd pod schedules there.
+  # Rolling updates use maxSurge 0 / maxUnavailable 1: with required anti-affinity and one
+  # node in the pool, maxSurge 1 would make the replacement pod Pending until CA adds a node.
   - target:
       group: apps
       version: v1
@@ -93,6 +102,22 @@ patches:
         path: /spec/template/spec/nodeSelector
         value:
           ecommerce.microservice: gateway
+      - op: add
+        path: /spec/template/spec/affinity
+        value:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              - labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/part-of: ecommerce
+                    app.kubernetes.io/component: gateway
+                topologyKey: kubernetes.io/hostname
+      - op: replace
+        path: /spec/strategy/rollingUpdate/maxSurge
+        value: 0
+      - op: replace
+        path: /spec/strategy/rollingUpdate/maxUnavailable
+        value: 1
       - op: replace
         path: /spec/template/spec/containers/0/resources/requests/cpu
         value: 500m
@@ -107,6 +132,22 @@ patches:
         path: /spec/template/spec/nodeSelector
         value:
           ecommerce.microservice: inventory
+      - op: add
+        path: /spec/template/spec/affinity
+        value:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              - labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/part-of: ecommerce
+                    app.kubernetes.io/component: inventory
+                topologyKey: kubernetes.io/hostname
+      - op: replace
+        path: /spec/strategy/rollingUpdate/maxSurge
+        value: 0
+      - op: replace
+        path: /spec/strategy/rollingUpdate/maxUnavailable
+        value: 1
       - op: replace
         path: /spec/template/spec/containers/0/resources/requests/cpu
         value: 500m
@@ -124,8 +165,31 @@ patches:
         path: /spec/template/spec/nodeSelector
         value:
           ecommerce.microservice: payments
+      - op: add
+        path: /spec/template/spec/affinity
+        value:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              - labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/part-of: ecommerce
+                    app.kubernetes.io/component: payments
+                topologyKey: kubernetes.io/hostname
+      - op: replace
+        path: /spec/strategy/rollingUpdate/maxSurge
+        value: 0
+      - op: replace
+        path: /spec/strategy/rollingUpdate/maxUnavailable
+        value: 1
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests/cpu
+        value: 500m
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/limits/cpu
+        value: 1000m
 
-  # Migration Jobs are pinned to the same pool as their microservice.
+  # Migration Jobs are pinned to the same pool as their microservice (transient one-shot pods;
+  # the anti-affinity rule applies to the long-running Deployment pods).
   - target:
       group: batch
       version: v1
@@ -160,16 +224,15 @@ patches:
         value:
           ecommerce.microservice: payments
 
-  # Micro VPS autoscaling sizing (AWS only; local base keeps 100m requests and HPA max 2/3).
-  # A t3.micro has 2 vCPU / 1 GiB. With all daemonsets, roughly 1.75 vCPU is available to
-  # app pods, so ONE gateway micro VPS fits 3 gateway pods at 500m CPU requests (1500m);
-  # the 4th pod stays Pending. HPA max is therefore 4 for gateway and inventory:
-  #   - HPA sees CPU above 60% of the 500m request (300m) under load and adds pods up to 4;
-  #   - the 4th gateway/inventory pod cannot be scheduled on its single micro VPS;
-  #   - Cluster Autoscaler matches the pod's nodeSelector using the pool's labels/capacity
-  #     annotations and raises gateway-md or inventory-md replicas (max 2 each);
-  #   - CAPA creates a second t3.micro for that pool; pods then fit 2 per micro VPS.
-  # Total micro VPS: 4 at baseline (gateway, inventory, payments, platform), max 6.
+  # Per-VPS HPA sizing (AWS only; local base keeps 100m requests, gateway max 2, inventory max 3,
+  # payments fixed at 1). Each service pod requests 500m CPU and limits 1000m; gateway and
+  # inventory HPA targets stay at 60% of request (300m) from base, payments-hpa.yaml matches.
+  # With one app pod per VPS:
+  #   - a service at baseline has 1 pod on 1 micro VPS; HPA sees CPU > 300m and asks for 2;
+  #   - the 2nd pod stays Pending because required anti-affinity forbids sharing that VPS;
+  #   - Cluster Autoscaler grows that service's pool 1 -> 2 (max-size 2), CAPA adds a t3.micro;
+  #   - each service is capped at 2 replicas / 2 micro VPS for now (cost ceiling; see docs).
+  # Baseline: 3 service micro VPS + 1 platform t3.small. Max: 6 service micro VPS + platform.
   - target:
       group: autoscaling
       version: v2
@@ -179,7 +242,7 @@ patches:
     patch: |-
       - op: replace
         path: /spec/maxReplicas
-        value: 4
+        value: 2
   - target:
       group: autoscaling
       version: v2
@@ -189,4 +252,4 @@ patches:
     patch: |-
       - op: replace
         path: /spec/maxReplicas
-        value: 4
+        value: 2

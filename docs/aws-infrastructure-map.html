@@ -33,7 +33,7 @@
 </style></head><body><div id="canvas">
   <div class="title">
     <h1>AWS E-commerce Infrastructure Map: how the stacks connect</h1>
-    <p>Two Kubernetes clusters, two autoscalers, and a dedicated <b>t3.micro micro VPS pool per microservice</b> (plus a platform pool). <b style="color:#0f766e">Teal solid</b> = request/data &nbsp;·&nbsp; <b style="color:#2563eb">Blue dashed</b> = control/config &nbsp;·&nbsp; <b style="color:#7c3aed">Purple dashed</b> = CI/images &nbsp;·&nbsp; <b style="color:#ea580c">Orange dashed</b> = EC2 scaling</p>
+    <p>Two Kubernetes clusters, two autoscalers, and <b>one app pod per t3.micro micro VPS</b> in a dedicated pool per microservice (plus a <b>t3.small platform node</b>). <b style="color:#0f766e">Teal solid</b> = request/data &nbsp;·&nbsp; <b style="color:#2563eb">Blue dashed</b> = control/config &nbsp;·&nbsp; <b style="color:#7c3aed">Purple dashed</b> = CI/images &nbsp;·&nbsp; <b style="color:#ea580c">Orange dashed</b> = EC2 scaling</p>
   </div>
 
   <!-- External / top -->
@@ -53,7 +53,7 @@
     <div class="h" style="color:#0f172a">GitHub repo + Actions</div>
     <div class="l"><span class="mono">DavidK4leido5/ecommerce-aws-gcp-azure</span><br>• <b>ci.yml</b>: typecheck · test · build<br>• <b>images.yml</b> → GHCR images:<br>&nbsp;&nbsp;<span class="mono">ghcr.io/davidk4leido5/ecommerce-{gateway,inventory,payments}:latest</span> (public)<br>• <b>frontend-pages.yml</b> → GitHub Pages</div>
   </div>
-  <div class="box" style="left:1215px;top:88px;width:345px;height:158px;background:#ffffff;border-color:#cbd5e1">
+  <div class="box" style="left:1215px;top:88px;width:345px;height:172px;background:#ffffff;border-color:#cbd5e1">
     <div class="h">Legend &amp; scale</div>
     <div class="l" style="font-size:10.2px">
       <span style="color:#0f766e;font-weight:700">━━▶</span> request / data &nbsp; <span style="color:#2563eb;font-weight:700">┅┅▶</span> control / config<br>
@@ -61,8 +61,9 @@
       • TLS terminates at <b>HAProxy</b>; NGF is HTTP only<br>
       • internal ELB is the only managed LB (control plane)<br>
       • RDS is the only managed data service<br>
-      • one dedicated micro VPS pool per microservice + platform pool<br>
-      • workers are <b>t3.micro</b> (2 vCPU, 1 GiB): 4 baseline → 6 max
+      • one app pod per VPS (required anti-affinity per service)<br>
+      • service VPS <b>t3.micro</b> (2 vCPU, 1 GiB): 3 baseline → 6 max<br>
+      • platform node <b>t3.small</b> (2 vCPU, 2 GiB): 1 fixed
     </div>
   </div>
 
@@ -83,7 +84,7 @@
     </div>
     <div class="box" style="position:absolute;left:14px;top:180px;width:312px;height:200px;background:#fff7ed;border-color:#fb923c;padding:8px 9px">
       <div class="h" style="font-size:12px;color:#9a3412">K3s management cluster (<span class="mono">~/.kube/config</span>)</div>
-      <div class="l">• <b>CAPI + CAPA controllers</b> (namespaces <span class="mono">capi</span>, <span class="mono">capa-system</span>)<br>• <b>cert-manager</b><br>• <b>Cluster Autoscaler</b> (ns <span class="mono">cluster-autoscaler</span>):<br>&nbsp;&nbsp;watches Pending pods → matches pool via MD capacity/labels annotations → raises gateway-md / inventory-md 1→2<br>• <span class="mono">haproxy-sync.timer</span> reads CAPI Machines every 10s → HAProxy backends</div>
+      <div class="l">• <b>CAPI + CAPA controllers</b> (namespaces <span class="mono">capi</span>, <span class="mono">capa-system</span>)<br>• <b>cert-manager</b><br>• <b>Cluster Autoscaler</b> (ns <span class="mono">cluster-autoscaler</span>):<br>&nbsp;&nbsp;watches Pending pods → matches the pool via MD capacity/labels annotations → raises gateway-md / inventory-md / payments-md 1→2<br>• <span class="mono">haproxy-sync.timer</span> reads CAPI Machines every 10s → HAProxy backends</div>
     </div>
   </div>
 
@@ -106,38 +107,38 @@
 
   <!-- platform micro VPS -->
   <div class="mini" style="left:468px;top:645px;width:287px;height:135px;background:#ecfeff;border-color:#06b6d4">
-    <div class="mh" style="color:#0e7490">platform micro VPS · t3.micro</div>
+    <div class="mh" style="color:#0e7490">platform VPS · t3.small (2 vCPU · 2 GiB)</div>
     <div class="msub">node label <b>ecommerce.microservice=platform</b></div>
-    <div class="ml">• NGF data plane (NGINX) · <b>NodePort :30080</b><br>• NGF controller · cert-generator · metrics-server<br>• pinned by Helm <span class="mono">nodeSelector</span> (addons values)<br>• baseline 1 · never autoscaled (max 1)</div>
+    <div class="ml">• NGF data plane (NGINX) · <b>NodePort :30080</b><br>• NGF controller · cert-generator · metrics-server<br>• CoreDNS pinned here by <span class="mono">install-addons.sh</span><br>• 2 GiB because NGF carries all inbound traffic · max 1</div>
   </div>
   <!-- gateway micro VPS -->
   <div class="mini" style="left:800px;top:645px;width:282px;height:135px;background:#ffffff;border-color:#10b981">
-    <div class="mh" style="color:#047857">gateway micro VPS · t3.micro</div>
+    <div class="mh" style="color:#047857">gateway micro VPS · t3.micro (1 pod)</div>
     <div class="msub">node label <b>ecommerce.microservice=gateway</b></div>
-    <div class="ml">• gateway pods · <b>HPA 1-4</b> on AWS (local 1-2)<br>• Service <span class="mono">gateway</span> :80 · container :3000<br>• writes <span class="mono">gateway_db</span> on RDS (TLS)<br>• 3 pods fit on 1 micro VPS; the 4th stays Pending → CA adds a 2nd</div>
+    <div class="ml">• gateway pods · <b>HPA 1-2</b> on AWS (local 1-2)<br>• Service <span class="mono">gateway</span> :80 · container :3000 · writes <span class="mono">gateway_db</span><br>• <span class="mono">nodeSelector</span> + required <b>podAntiAffinity</b> → 1 gateway pod per VPS<br>• 2nd replica stays Pending → CA adds a 2nd gateway VPS</div>
   </div>
   <!-- placement note -->
   <div class="mini" style="left:468px;top:800px;width:287px;height:222px;background:#ffffff;border-color:#5eead4">
     <div class="mh">Placement: pods → micro VPS</div>
     <div class="ml" style="font-size:9.4px">
       • each worker registers node label <b>ecommerce.microservice=&lt;pool&gt;</b> at kubeadm join (KubeadmConfigTemplate kubelet <span class="mono">--node-labels</span>)<br>
-      • gateway/inventory/payments Deployments and migration Jobs select their own pool with <span class="mono">nodeSelector</span> (AWS overlay)<br>
-      • platform add-ons select <span class="mono">ecommerce.microservice=platform</span> via Helm values<br>
+      • gateway/inventory/payments Deployments and migration Jobs use <span class="mono">nodeSelector</span> + a <b>required podAntiAffinity</b> on <span class="mono">kubernetes.io/hostname</span>: one app pod per VPS, no sharing within a service<br>
+      • platform add-ons select <span class="mono">ecommerce.microservice=platform</span> (Helm values); CoreDNS is pinned there by install-addons.sh<br>
       • Calico + kube-proxy DaemonSets run on every node; AWS CCM runs on the control plane<br>
       • images pulled from public GHCR <span class="mono">:latest</span>
     </div>
   </div>
   <!-- inventory micro VPS -->
   <div class="mini" style="left:800px;top:800px;width:282px;height:100px;background:#ffffff;border-color:#10b981">
-    <div class="mh" style="color:#047857">inventory micro VPS · t3.micro</div>
+    <div class="mh" style="color:#047857">inventory micro VPS · t3.micro (1 pod)</div>
     <div class="msub">node label <b>ecommerce.microservice=inventory</b></div>
-    <div class="ml">• inventory pods · <b>HPA 1-4</b> (local 1-3) · gRPC :50051<br>• Service <span class="mono">inventory</span> :50051 · <span class="mono">inventory_db</span> on RDS<br>• 3 pods fit / micro VPS; 4th Pending → CA adds a 2nd node</div>
+    <div class="ml">• inventory pods · <b>HPA 1-2</b> (local 1-3) · gRPC :50051<br>• Service <span class="mono">inventory</span> :50051 · <span class="mono">inventory_db</span> on RDS<br>• <span class="mono">nodeSelector</span> + anti-affinity → 1 inventory pod per VPS; 2nd Pending → CA adds a 2nd VPS</div>
   </div>
   <!-- payments micro VPS -->
   <div class="mini" style="left:800px;top:922px;width:282px;height:100px;background:#ffffff;border-color:#10b981">
-    <div class="mh" style="color:#047857">payments micro VPS · t3.micro</div>
+    <div class="mh" style="color:#047857">payments micro VPS · t3.micro (1 pod)</div>
     <div class="msub">node label <b>ecommerce.microservice=payments</b></div>
-    <div class="ml">• payments pod · <b>1</b> (no HPA) · gRPC :50051<br>• Service <span class="mono">payments</span> :50051 · <span class="mono">payments_db</span> on RDS<br>• nodeSelector payments · stays 1 node (max 1)</div>
+    <div class="ml">• payments pods · <b>HPA 1-2</b> (new on AWS) · gRPC :50051<br>• Service <span class="mono">payments</span> :50051 · <span class="mono">payments_db</span> on RDS<br>• <span class="mono">nodeSelector</span> + anti-affinity → 1 payments pod per VPS; 2nd Pending → CA adds a 2nd VPS</div>
   </div>
 
   <!-- RDS -->
@@ -151,7 +152,7 @@
   <!-- New worker -->
   <div class="box" style="left:1215px;top:870px;width:345px;height:140px;background:#ecfdf5;border:2px dashed #10b981">
     <div class="h" style="color:#047857">New worker EC2 · t3.micro (on demand)</div>
-    <div class="l" style="font-size:10px">• added to <b>gateway-md OR inventory-md</b> when that pool's 4th pod stays Pending<br>• kubeadm joins via internal ELB :6443; node gets that pool's label<br>• becomes a 2nd micro VPS for that service (4 → 5/6 workers)<br>• when idle ~2 min: CA drains it, CAPA terminates it</div>
+    <div class="l" style="font-size:10px">• added to <b>gateway-md, inventory-md OR payments-md</b> when that pool's 2nd pod stays Pending<br>• kubeadm joins via internal ELB :6443; node gets that pool's label<br>• becomes a 2nd micro VPS for that service (4 → 5/6/7 workers)<br>• when idle ~2 min: CA drains it, CAPA terminates it</div>
     <span class="tag" style="background:#d1fae5;color:#047857">only exists while scaled out</span>
   </div>
 
@@ -160,30 +161,30 @@
   <div class="gh" style="left:58px;top:1222px;color:#0f172a">EC2 (VPS) autoscaling flow: dedicated micro VPS pools + HPA + Cluster Autoscaler + CAPA</div>
   <div class="flow" style="left:58px;top:1254px;width:460px;height:86px">
     <div class="fh"><span class="stepnum" style="background:#0f766e">1</span>Traffic rises</div>
-    <div class="fl">k6 load or real users hit the API. HPA sees average CPU above 60% of the pod's CPU request. On AWS, gateway/inventory pods request <b>500m CPU / 128Mi</b> (limit 1000m / 512Mi).</div>
+    <div class="fl">k6 load or real users hit the API. HPA sees average CPU above 60% of the pod's CPU request. On AWS, every gateway/inventory/payments pod requests <b>500m CPU / 128Mi</b> (limit 1000m / 512Mi); 60% = 300m.</div>
   </div>
   <div class="flow" style="left:586px;top:1254px;width:460px;height:86px">
-    <div class="fh"><span class="stepnum" style="background:#0f766e">2</span>HPA adds pods in their own pool</div>
-    <div class="fl">gateway-hpa and inventory-hpa add replicas up to <b>4 each</b> (local base max 2/3). New pods are pinned by <span class="mono">nodeSelector</span> to their microservice's own micro VPS pool. payments stays at 1.</div>
+    <div class="fh"><span class="stepnum" style="background:#0f766e">2</span>HPA asks for a 2nd pod</div>
+    <div class="fl">gateway-hpa, inventory-hpa and payments-hpa each add a replica 1 → 2 (local base: payments fixed at 1, max 2/3 for the others). Pods are pinned by <span class="mono">nodeSelector</span> to their own service pool.</div>
   </div>
   <div class="flow" style="left:1114px;top:1254px;width:428px;height:86px">
-    <div class="fh"><span class="stepnum" style="background:#0f766e">3</span>The 4th pod stays Pending</div>
-    <div class="fl">A t3.micro has ~1.75 vCPU free for app pods after Calico's 250m request. <b>3 × 500m = 1500m fits</b>; the 4th pod (2000m total) does not, so it stays Pending on that pool's single micro VPS.</div>
+    <div class="fh"><span class="stepnum" style="background:#0f766e">3</span>The 2nd pod stays Pending</div>
+    <div class="fl">The first micro VPS already runs this service's pod. Required <b>podAntiAffinity</b> on hostname refuses to place a 2nd pod of the same service there, even though that node still has free CPU, so the new pod stays Pending.</div>
   </div>
   <div class="flow" style="left:58px;top:1362px;width:460px;height:86px">
     <div class="fh"><span class="stepnum" style="background:#ea580c">4</span>Cluster Autoscaler picks the pool</div>
-    <div class="fl">Runs on manager K3s. Its CAPI template node gets labels from <span class="mono">capacity.../labels</span> (<span class="mono">ecommerce.microservice=gateway</span> or inventory) and cpu/memory annotations, so the Pending pod's nodeSelector matches only its pool; CA raises <b>gateway-md or inventory-md 1→2</b> (payments/platform stay 1).</div>
+    <div class="fl">Runs on manager K3s. Its CAPI template node gets labels from <span class="mono">capacity.../labels</span> (<span class="mono">ecommerce.microservice=gateway</span>, inventory or payments) and cpu/memory annotations, so the Pending pod's nodeSelector matches only its pool; CA raises <b>gateway-md, inventory-md or payments-md 1→2</b> (platform-md stays 1).</div>
   </div>
   <div class="flow" style="left:586px;top:1362px;width:460px;height:86px">
     <div class="fh"><span class="stepnum" style="background:#ea580c">5</span>CAPA rents another micro VPS</div>
     <div class="fl">CAPA calls EC2 <span class="mono">RunInstances</span> for another <b>t3.micro</b>. cloud-init runs kubeadm join; kubelet registers the node with the same pool label; AWS CCM sets providerID and marks it Ready.</div>
   </div>
   <div class="flow" style="left:1114px;top:1362px;width:428px;height:86px">
-    <div class="fh"><span class="stepnum" style="background:#ea580c">6</span>Load spreads; then scale-in</div>
-    <div class="fl">kube-scheduler places the Pending pod on the new micro VPS (now 2 nodes in that pool). When load stops: HPA → 1, CA waits ~2 min, drains the extra node, CAPA terminates the EC2. <b>Baseline 4 micro VPS returns.</b></div>
+    <div class="fh"><span class="stepnum" style="background:#ea580c">6</span>One pod per VPS; then scale-in</div>
+    <div class="fl">kube-scheduler places the 2nd pod on the new micro VPS (one app pod per VPS). Load stops: HPA → 1, CA waits ~2 min, drains the extra node, CAPA terminates the EC2. <b>Baseline 3 service micro VPS + platform returns.</b></div>
   </div>
-  <div class="small" style="position:absolute;left:58px;top:1462px;width:1484px;z-index:3;color:#334155"><b>Cost:</b> baseline 4 micro VPS (gateway, inventory, payments, platform) + t3.small control plane + manager; max 6 micro VPS (+1 gateway, +1 inventory), about $14/month each on-demand while running (baseline ~$140-145/month; full scale-out ~$165-175).</div>
-  <div class="small" style="position:absolute;left:58px;top:1478px;width:1484px;z-index:3;color:#334155"><b>Status:</b> the micro VPS pools, node labels/nodeSelectors, HPA max 4 and Cluster Autoscaler wiring are configured and statically validated; live EC2 scale-out and 1 GiB memory tuning still need their first end-to-end load test.</div>
+  <div class="small" style="position:absolute;left:58px;top:1462px;width:1484px;z-index:3;color:#334155"><b>Cost:</b> baseline 3 service micro VPS (t3.micro) + 1 platform t3.small + t3.small control plane + manager; max 6 service micro VPS + platform (+3 micro VPS, one each for gateway/inventory/payments), about $14/month each on-demand while running (baseline ~$150-155/month; full scale-out ~$190-195).</div>
+  <div class="small" style="position:absolute;left:58px;top:1478px;width:1484px;z-index:3;color:#334155"><b>Status:</b> one-pod-per-VPS pools, nodeSelectors + required anti-affinity, HPA max 2 (payments included), CoreDNS pinning and Cluster Autoscaler wiring are statically validated; live EC2 scale-out, rolling updates and platform memory still need a real load test.</div>
   <div class="small" style="position:absolute;left:58px;top:1494px;width:1484px;z-index:3;color:#64748b">Kubeconfig rule: workload objects use <span class="mono">--kubeconfig ~/ecommerce-aws-gcp-azure/infra/aws/generated/ecommerce-workload.kubeconfig</span>; CAPI objects and Cluster Autoscaler use the manager's default K3s kubeconfig (<span class="mono">~/.kube/config</span>).</div>
 
   <svg id="arrows" viewBox="0 0 1600 1560" xmlns="http://www.w3.org/2000/svg">
@@ -248,7 +249,7 @@
 
     <!-- CAPA to new worker -->
     <path d="M240 740 L240 1135 L1385 1135 L1385 1012" fill="none" stroke="#ea580c" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#ah-orange)"/>
-    <text class="al9" x="560" y="1127" fill="#c2410c">CAPA: EC2 RunInstances → new t3.micro added to gateway-md or inventory-md (the pool whose pods are Pending)</text>
+    <text class="al9" x="560" y="1127" fill="#c2410c">CAPA: EC2 RunInstances → new t3.micro added to the pool whose 2nd pod is Pending (gateway-md, inventory-md or payments-md)</text>
 
     <!-- New worker joins cluster -->
     <path d="M1215 935 L1102 935" fill="none" stroke="#ea580c" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#ah-orange)"/>
