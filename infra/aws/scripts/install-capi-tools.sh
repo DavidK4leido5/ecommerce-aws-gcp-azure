@@ -47,7 +47,9 @@ install_pinned_binary() {
   if [ -x "${target}" ]; then
     current="$("${target}" version -o short 2>/dev/null | head -n1 || true)"
   fi
-  if [ "${current}" = "${want_version}" ]; then
+  # clusterctl prints a leading v (v1.15.0) while clusterawsadm omits it (2.13.1).
+  # Compare without the prefix so both pinned versions verify consistently.
+  if [ "${current#v}" = "${want_version#v}" ]; then
     log "${name} ${want_version} already installed at ${target}"
     return 0
   fi
@@ -61,7 +63,7 @@ install_pinned_binary() {
   ${SUDO} install -m 0755 -o root -g root "${tmp}" "${target}"
   rm -f "${tmp}"
   current="$("${target}" version -o short 2>/dev/null | head -n1 || true)"
-  [ "${current}" = "${want_version}" ] || die "${name} reports version '${current}', expected '${want_version}'"
+  [ "${current#v}" = "${want_version#v}" ] || die "${name} reports version '${current}', expected '${want_version}'"
   log "${name} ${want_version} installed"
 }
 
