@@ -140,11 +140,11 @@ for svc in "${SERVICES[@]}"; do
   app_user="${APP_USERS[${svc}]}"
   app_db="${APP_DBS[${svc}]}"
   app_pass="${APP_PASSWORDS[${svc}]}"
-  database_url="postgresql://${app_user}:${app_pass}@${RDS_ENDPOINT}:${RDS_PORT}/${app_db}?sslmode=require"
+  database_url="postgresql://${app_user}:${app_pass}@${RDS_ENDPOINT}:${RDS_PORT}/${app_db}?sslmode=no-verify"
   kube_workload -n ecommerce create secret generic "${svc}-db" \
     --from-literal=DATABASE_URL="${database_url}" \
     --dry-run=client -o yaml | kube_workload apply -f - >/dev/null
-  log "secret ecommerce/${svc}-db updated (DATABASE_URL -> ${app_user}@${RDS_ENDPOINT}:${RDS_PORT}/${app_db}?sslmode=require)"
+  log "secret ecommerce/${svc}-db updated (DATABASE_URL -> ${app_user}@${RDS_ENDPOINT}:${RDS_PORT}/${app_db}?sslmode=no-verify)"
 done
 
 log "RDS initialization complete."

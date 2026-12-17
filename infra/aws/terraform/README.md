@@ -70,7 +70,7 @@ CORS on the gateway allows `GITHUB_PAGES_ORIGIN`.
 | Manager local access to the EIP | CAPI controller pods -> `<MANAGER_PUBLIC_DNS>` -> EIP. The EIP is added to `lo` on the manager, so local connections stay local and hit HAProxy | Avoids relying on an internet hairpin; pods do not read the manager's `/etc/hosts`. Also lets the manager curl `https://<API_HOSTNAME>/` locally (sslip.io resolves to the EIP, which is local). |
 | Workload node -> API endpoint | kubeadm/kubelet resolve the internal ELB DNS (private IPs inside the VPC); `<MANAGER_PUBLIC_DNS>` is still mapped to `<MANAGER_PRIVATE_IP>` in `/etc/hosts` for the admin HAProxy `:6443` path | Traffic stays in the VPC (source = private IP, allowed by "all from VPC CIDR"). No 0.0.0.0/0 rule on 6443. |
 | Admin -> workload API via manager | `https://<MANAGER_PUBLIC_DNS>:6443` -> manager EIP -> HAProxy `:6443` -> control-plane machine `:6443` | Admin/fallback path; kubeadm uses the internal ELB endpoint. `MANAGER_PUBLIC_DNS` and `MANAGER_PUBLIC_IP` are extra API server certSANs. |
-| Manager / pods -> RDS | Manager SG / workload SG -> RDS SG :5432 -> RDS private endpoint | App pods connect with `sslmode=require`. |
+| Manager / pods -> RDS | Manager SG / workload SG -> RDS SG :5432 -> RDS private endpoint | App pods connect with `sslmode=no-verify` (TLS encrypted, RDS CA not verified by Node `pg` v9; `require` is treated as `verify-full`). |
 | SSH | Admin -> manager EIP:22 and workload node public IPs:22 | Only `admin_cidr`. SSM Session Manager is an optional fallback on the manager. |
 | Certbot -> Let's Encrypt | Manager outbound HTTPS -> ACME API; Let's Encrypt inbound HTTP :80 for validation | Manager egress is open; no inbound SSH/key required for certbot. |
 
@@ -458,7 +458,7 @@ Behaviour:
 - RDS: `psql -h $RDS_ENDPOINT -p $RDS_PORT -U $RDS_MASTER_USERNAME -d $RDS_DB_NAME`
   (default DB `postgres`); fetch `username`/`password` from the JSON secret at
   `RDS_MASTER_SECRET_ARN` with `aws secretsmanager get-secret-value` (the
-  manager role can read it); app connections `sslmode=require`.
+  manager role can read it); app connections use `sslmode=no-verify` (TLS without CA verification).
 - Preflight/TLS checks from the manager: expect `API_HOSTNAME` to resolve to
   `MANAGER_PUBLIC_IP`, ports 80/443/6443 listening, and
   `curl --resolve "$API_HOSTNAME:443:127.0.0.1" "https://$API_HOSTNAME/"` (no
@@ -649,7 +649,7 @@ curl -sS -o /dev/null -w '%{http_code}' "https://$API_HOSTNAME/healthz"   # 200 
 - **RDS**: private, no public access, encrypted with the AWS-managed key by
   default, 1-day backups, `skip_final_snapshot = true`, deletion protection off,
   `auto_minor_version_upgrade = false` (pinned `17.12`), `apply_immediately = true`.
-  `sslmode=require` works out of the box; SSL is not forced server-side (no
+  `sslmode=no-verify` works out of the box; SSL is not forced server-side (no
   custom parameter group). The master username is `dbadmin`; the default
   database is `postgres`; `init-rds.sh` creates the application databases/users.
   The RDS-managed secret is scheduled for deletion with the instance, usually

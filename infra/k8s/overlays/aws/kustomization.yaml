@@ -8,7 +8,7 @@ kind: Kustomization
 # Prerequisites (run on the manager, see infra/aws/capi/README.md):
 #   1. Workload cluster is up and addons are installed (Calico, Gateway API, NGF NodePort 30080).
 #   2. infra/aws/scripts/init-rds.sh created namespace ecommerce, the three databases/users,
-#      and Secrets gateway-db / inventory-db / payments-db (DATABASE_URL, sslmode=require).
+#      and Secrets gateway-db / inventory-db / payments-db (DATABASE_URL, sslmode=no-verify).
 #   3. GHCR packages ghcr.io/davidk4leido5/ecommerce-{gateway,inventory,payments}:latest are public.
 #      For private packages, deploy-app.sh optionally creates the ghcr-pull secret and attaches
 #      it to the ecommerce/default ServiceAccount when GHCR_TOKEN is set.

@@ -49,7 +49,7 @@ Workload cluster "ecommerce-workload" (K8s v1.35.7, kubeadm on CAPA Ubuntu 24.04
              metrics-server chart 3.14.0, optional Cluster Autoscaler v1.35.3
   - namespace ecommerce: gateway/inventory/payments Deployments + HPAs + migration Jobs + Gateway/HTTPRoute
              |
-             v  sslmode=require (5432, from workload SG)
+             v  TLS sslmode=no-verify (5432, from workload SG)
 Amazon RDS PostgreSQL (private subnets, Terraform-managed)
 ```
 
@@ -306,12 +306,12 @@ Optional step: `bash infra/aws/scripts/install-cluster-autoscaler.sh` (or pass
    The NGF data-plane Deployment/Service `ecommerce-gateway-nginx` is created only after
    the Gateway is applied in step 5.
 4. **init-rds.sh** - reads the RDS master secret from Secrets Manager, connects to
-   `postgres` on `RDS_ENDPOINT:RDS_PORT` with `sslmode=require`, creates
+   `postgres` on `RDS_ENDPOINT:RDS_PORT` (admin psql uses `PGSSLMODE=require`), creates
    `gateway_db`/`inventory_db`/`payments_db` and `gateway_app`/`inventory_app`/
    `payments_app` (idempotent; passwords generated once into
    `infra/aws/generated/rds-app-credentials.env`, chmod 600), grants schema access,
    verifies each app user can connect, and creates/updates Secrets `gateway-db`,
-   `inventory-db`, `payments-db` (key `DATABASE_URL`, `sslmode=require`) in namespace
+   `inventory-db`, `payments-db` (key `DATABASE_URL`, `sslmode=no-verify`; Node `pg` v9 treats `require` as `verify-full` and does not trust the RDS CA) in namespace
    `ecommerce`. Delete the credentials file to rotate passwords on the next run.
 5. **deploy-app.sh** - deletes prior migration Jobs, applies
    `infra/k8s/overlays/aws` (GHCR images + `imagePullPolicy: Always`, `CORS_ORIGINS`,

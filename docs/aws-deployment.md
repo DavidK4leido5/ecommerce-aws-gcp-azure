@@ -48,7 +48,7 @@ Workload cluster ecommerce-workload (Kubernetes v1.35.7, CAPA Ubuntu 24.04 x86_6
    - Calico CNI, AWS CCM (ClusterResourceSet), Gateway API v1.7.0,
      NGINX Gateway Fabric 2.9.2, metrics-server, optional Cluster Autoscaler
    - namespace ecommerce: Deployments, HPAs, migration Jobs, Gateway + HTTPRoute
-   |  sslmode=require, TCP 5432 from the workload security group
+   |  TLS (sslmode=no-verify), TCP 5432 from the workload security group
    v
 Amazon RDS PostgreSQL 17.12 (db.t4g.micro, 20 GB gp3, private DB subnets, Secrets Manager password)
 ```
@@ -572,7 +572,7 @@ Stopping EC2 instances is **not** a full pause: stopped instances still bill EBS
 - **Terraform** files are split by concern in `infra/aws/terraform`: `vpc.tf`, `security-groups.tf`, `iam.tf`, `manager.tf`, `rds.tf`, `budget.tf`, `outputs.tf`. Read `templates/user-data.yaml.tftpl`, `files/bootstrap.sh`, and `files/haproxy.cfg.tmpl` to see how the manager bootstraps K3s, certbot, and HAProxy.
 - **CAPI/CAPA** manifests are in `infra/aws/capi/templates/cluster.yaml.tpl`; the `capi` namespace objects are the Cluster, AWSCluster, KubeadmControlPlane, MachineDeployments, and KubeadmConfigTemplates. `clusterctl describe cluster ecommerce-workload -n capi` is a good live view.
 - **HAProxy sync** is a systemd timer on the manager that reads CAPI Machines every 10 seconds and rewrites `/etc/haproxy/haproxy.cfg`: `:443` terminates TLS and forwards to all workload nodes on `:30080`; `:6443` passthrough goes to the control plane; `:80` serves ACME and redirects. It is the glue between the static Elastic IP and dynamic workload nodes.
-- **RDS** is private, encrypted, and uses Secrets Manager for the master password; app users and databases are created by `init-rds.sh` and app passwords live only in the gitignored `infra/aws/generated/` directory and Kubernetes Secrets. The `psql` package on the manager is only the client.
+- **RDS** is private, encrypted, and uses Secrets Manager for the master password; app users and databases are created by `init-rds.sh` and app passwords live only in the gitignored `infra/aws/generated/` directory and Kubernetes Secrets. The `psql` package on the manager is only the client. App `DATABASE_URL` values use `sslmode=no-verify` because Node's `pg` driver (v9) treats `sslmode=require` as `verify-full` and the RDS CA is not in Node's trust store; the connection is still TLS-encrypted, just without CA verification. For production, mount the Amazon RDS CA bundle and use `verify-full`.
 - **GitHub Actions** has three workflows: `ci.yml` (typecheck/test/build), `images.yml` (GHCR images), and `frontend-pages.yml` (static storefront to Pages).
 - **Lifecycle scripts:** `infra/aws/scripts/aws-down.sh`, `aws-up.sh`, and `lifecycle-lib.sh`; read their headers (`--help`) for the step list, state file, and resume behavior.
 
