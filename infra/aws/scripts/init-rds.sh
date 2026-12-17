@@ -104,6 +104,10 @@ for svc in "${SERVICES[@]}"; do
   run_master_psql -d "${ADMIN_DB}" -v app_user="${app_user}" -v app_pass="${app_pass}" -v db_name="${app_db}" <<'SQL'
 SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'app_user', :'app_pass')
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'app_user') \gexec
+-- PostgreSQL 16+ requires the executor of CREATE/ALTER DATABASE ... OWNER TO be able
+-- to SET ROLE to the target owner. The RDS master user is not a superuser, so make it
+-- a member of the app role first (the creator has ADMIN OPTION on the role it created).
+SELECT format('GRANT %I TO CURRENT_USER', :'app_user') \gexec
 SELECT format('ALTER ROLE %I WITH LOGIN PASSWORD %L', :'app_user', :'app_pass') \gexec
 SELECT format('CREATE DATABASE %I OWNER %I', :'db_name', :'app_user')
 WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'db_name') \gexec
