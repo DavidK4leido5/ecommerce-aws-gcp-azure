@@ -51,7 +51,7 @@ ssh_private_key_path = "~/.ssh/ec2-access-key-pair.pem"
 # ---------------------------------------------------------------------------
 # Created only when enable_budget = true, budget_alert_email is non-empty and
 # budget_limit_usd is greater than 0. Alerts fire at 80% actual and 100%
-# forecasted. Full-stack demo spend is roughly USD 125-130/month on-demand; 100
+# forecasted. Full-stack demo spend is roughly USD 150-155/month on-demand; 100
 # gives an early warning. Set budget_limit_usd = "0" to skip creating the budget
 # (budget_alert_email can stay set: it is also the ACME email fallback).
 enable_budget      = true

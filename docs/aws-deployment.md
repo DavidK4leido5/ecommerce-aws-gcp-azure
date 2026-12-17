@@ -3,7 +3,7 @@
 This guide takes the ecommerce showcase from the local Docker Desktop stack to a self-hosted AWS deployment:
 
 - **Storefront (frontend):** static site on GitHub Pages, deployed by GitHub Actions.
-- **API:** self-hosted HTTPS directly on the manager EC2 (HAProxy + Let's Encrypt), forwarded to NGINX Gateway Fabric on a CAPI/CAPA workload cluster. No CloudFront, no managed load balancer, no CDN.
+- **API:** self-hosted HTTPS directly on the manager EC2 (HAProxy + Let's Encrypt), forwarded to NGINX Gateway Fabric on a CAPI/CAPA workload cluster. No CloudFront or CDN. CAPA creates one internal classic ELB for the workload cluster's kubeadm API server (required by CAPA's kubeadm control plane); it is not the public entry point.
 - **Microservices:** `gateway`, `inventory`, and `payments` on a self-hosted kubeadm cluster created with Cluster API (CAPI) and Cluster API Provider AWS (CAPA).
 - **Database:** Amazon RDS for PostgreSQL in private subnets, with the master password managed in Secrets Manager.
 - **Images:** built and published to GHCR by GitHub Actions (`ghcr.io/davidk4leido5/ecommerce-*:latest`).
@@ -32,17 +32,19 @@ https://api.<manager-eip-with-dashes>.sslip.io   (or custom api_hostname, Let's 
 Manager EC2 (t4g.small, Ubuntu 24.04 arm64, Elastic IP, K3s v1.36.8+k3s1)
    - HAProxy :443  TLS termination (certbot/Let's Encrypt cert) -> all workload nodes :30080
    - HAProxy :80   ACME HTTP-01 webroot (/.well-known/acme-challenge/) + 301 redirect to HTTPS
-   - HAProxy :6443 -> workload control plane :6443 (TLS passthrough)
+   - HAProxy :6443 -> workload control plane :6443 (admin path; TLS passthrough)
    - K3s API on 127.0.0.1:6444, CAPI v1.15.0 + CAPA v2.13.1 controllers
    - clusterctl / clusterawsadm / helm / aws CLI / psql client / certbot installed on first boot
-   - CAPI objects live in namespace 'capi'; 2 GB swapfile for the 2 GB instance
-   |  CAPI/CAPA creates and manages EC2 instances; no AWS load balancer
+   - CAPI objects live in namespace 'capi'
+   |  CAPI/CAPA creates the workload EC2 instances + one internal classic ELB for the API server
    v
-Workload cluster ecommerce-workload (Kubernetes v1.35.7, Ubuntu 24.04 arm64 AMIs)
-   - 1 control plane  t4g.small   (kubeadm)
-   - gateway-md       t4g.small   min 1, max 2
-   - inventory-md     t4g.small   min 1, max 3
-   - payments-md      t4g.small   min 1, max 1
+Workload cluster ecommerce-workload (Kubernetes v1.35.7, CAPA Ubuntu 24.04 x86_64 AMIs)
+   - 1 control plane  t3.small   (kubeadm; 2 GB RAM, no swap)
+   - gateway-md       t3.small   min 1, max 2
+   - inventory-md     t3.small   min 1, max 3
+   - payments-md      t3.small   min 1, max 1
+   - internal classic ELB 'ecommerce-workload-apiserver' (:6443, internal scheme, workload SG)
+   (CAPA publishes Ubuntu 24.04 AMIs for x86_64 only, so workload nodes use x86_64 t3.small.)
    - Calico CNI, AWS CCM (ClusterResourceSet), Gateway API v1.7.0,
      NGINX Gateway Fabric 2.9.2, metrics-server, optional Cluster Autoscaler
    - namespace ecommerce: Deployments, HPAs, migration Jobs, Gateway + HTTPRoute
@@ -53,12 +55,13 @@ Amazon RDS PostgreSQL 17.12 (db.t4g.micro, 20 GB gp3, private DB subnets, Secret
 
 Network layout: VPC `10.30.0.0/16`; public subnets `10.30.0.0/24` and `10.30.1.0/24` (manager + workload nodes, public IPs, no NAT); private DB subnets `10.30.10.0/24` and `10.30.11.0/24`. Security groups allow only the traffic described in the Terraform README; no ingress rule uses `0.0.0.0/0` except HAProxy `:80` (ACME + redirect) and `:443` (public API), which must be reachable from the internet.
 
-### How traffic reaches the workload cluster without an AWS load balancer or CDN
+### How traffic reaches the workload cluster and the API
 
-- The CAPI control plane endpoint is the manager's public DNS name on port 6443. Inside the VPC, the manager and workload nodes map that name to the manager private IP via `/etc/hosts`; on the manager the Elastic IP is also added to loopback. HAProxy owns `:6443` and forwards to the control-plane Machine's private IP on `:6443`.
-- HAProxy owns `:443`, terminates TLS with the Let's Encrypt certificate for `API_HOSTNAME` (`/etc/haproxy/certs/api.pem`), and forwards HTTP to every CAPI Machine's private IP on `:30080`, the NGF NodePort. CloudFront is not used.
-- HAProxy owns `:80`, serves `/.well-known/acme-challenge/*` from `/var/www/certbot` (via the `acme-webroot.service` helper on `127.0.0.1:8080`) for Let's Encrypt HTTP-01, and 301-redirects every other request to `https://<host><path>`.
-- The public API hostname is derived from the manager Elastic IP by default (`api.<eip-with-dashes>.sslip.io`, for example `api.49-148-35-181.sslip.io`) using free wildcard DNS from `sslip.io`; no domain or DNS record is required. You can instead set `api_hostname` and point an A record at the manager EIP.
+- **Workload Kubernetes API (kubeadm/control plane):** CAPA creates one internal classic ELB named `ecommerce-workload-apiserver` in the two public subnets and writes its DNS name to `AWSCluster.spec.controlPlaneEndpoint`; the CAPI Cluster controller copies it to `Cluster.spec.controlPlaneEndpoint`. The ELB uses the workload security group (`securityGroupOverrides` for `apiserver-lb`/`lb`), so `:6443` stays private to the VPC and `admin_cidr`; there is no `0.0.0.0/0` rule for 6443. The manager and workload nodes resolve the internal ELB DNS name to private IPs inside the VPC. CAPA cannot run a kubeadm control plane with `loadBalancerType: disabled` (it fails with `APIServer ELB not available` and then rejects the disabled LB type during attachment), so this ELB is required. It costs roughly `$18-20/month` and is deleted when the CAPI cluster is deleted.
+- **Manager HAProxy `:6443`** still forwards to the control-plane Machine's private IP on `:6443` as an admin/fallback path through the manager EIP. The manager and nodes map `MANAGER_PUBLIC_DNS` to the manager private IP via `/etc/hosts`, and the manager EIP is added to loopback; kubeadm uses the ELB endpoint, while the manager DNS/EIP remain additional API server certificate SANs for admin access.
+- **Public HTTPS API:** HAProxy owns `:443`, terminates TLS with the Let's Encrypt certificate for `API_HOSTNAME` (`/etc/haproxy/certs/api.pem`), and forwards HTTP to every CAPI Machine's private IP on `:30080`, the NGF NodePort. CloudFront is not used.
+- **HTTP `:80`:** HAProxy serves `/.well-known/acme-challenge/*` from `/var/www/certbot` (via the `acme-webroot.service` helper on `127.0.0.1:8080`) for Let's Encrypt HTTP-01, and 301-redirects every other request to `https://<host><path>`.
+- **Public API hostname:** derived from the manager Elastic IP by default (`api.<eip-with-dashes>.sslip.io`, for example `api.49-148-35-181.sslip.io`) using free wildcard DNS from `sslip.io`; no domain or DNS record is required. You can instead set `api_hostname` and point an A record at the manager EIP.
 - AWS Cloud Controller Manager is required because kubelets run with `cloud-provider: external`; the CCM sets each Node's `providerID` so CAPI can match Nodes to Machines and untaints them.
 - `psql` exists on the manager only as the PostgreSQL **client** used by `init-rds.sh` to connect to RDS. No PostgreSQL server runs on the manager or any workload node; all databases live in RDS.
 
@@ -71,9 +74,9 @@ Network layout: VPC `10.30.0.0/16`; public subnets `10.30.0.0/24` and `10.30.1.0
 
 ## 2. Cost and time
 
-Estimated on-demand cost in `ap-southeast-1` as of December 2026: **about USD 128-130 per month** for the full stack. Main items: manager t4g.small (~$15.48), control-plane t4g.small (~$15.48), three t4g.small worker nodes (~$46.44), 110 GB gp3 EBS (~$10.56), RDS db.t4g.micro + 20 GB (~$21), five public IPv4 addresses (~$18.25), Secrets Manager (~$0.40), Let's Encrypt/certbot/sslip.io ($0), CloudWatch/data transfer (~$0-2). Prices exclude tax and credits; check the AWS Pricing Calculator.
+Estimated on-demand cost in `ap-southeast-1` as of December 2026: **about USD 150-155 per month** for the full stack. Main items: manager t4g.small arm64 (~$15.48), control-plane t3.small x86_64 (~$16.64), three t3.small worker nodes (~$49.93), internal classic ELB for the workload API server (~$18-20), 110 GB gp3 EBS (~$10.56), RDS db.t4g.micro + 20 GB (~$21), five public IPv4 addresses (~$18.25), Secrets Manager (~$0.40), Let's Encrypt/certbot/sslip.io ($0), CloudWatch/data transfer (~$0-2). Prices exclude tax and credits; check the AWS Pricing Calculator.
 
-**Free plan / `$200` credit:** all five EC2 instances default to `t4g.small`, which is Free Tier eligible. A new AWS Free plan account rejects non-Free-Tier instance types, so `t4g.medium` (the previous default) fails with `The specified instance type is not eligible for Free Tier`. Keep `t4g.small` unless the account is on a Paid plan; `t4g.medium` is an optional override. The RDS `db.t4g.micro` instance was created successfully on this plan. If your account is on the Free plan, check the AWS Billing console to see how the `$200` credit is being applied; RDS, EBS and public IPv4 charges may not be covered by Free Tier allowances, so do not leave the stack running.
+**Free plan / `$200` credit:** all five EC2 instance types default to Free Tier eligible options: the manager is `t4g.small` (arm64, Canonical Ubuntu AMI) and the four workload nodes are `t3.small` (x86_64, CAPA Ubuntu AMI). A new AWS Free plan account rejects non-Free-Tier instance types, so `t4g.medium` and `t3.medium` fail with `The specified instance type is not eligible for Free Tier`. CAPA's Ubuntu 24.04 AMIs are x86_64 only, which is why the workload nodes use `t3.small` instead of `t4g.small`; `t4g.medium` remains an optional manager override for a Paid plan. The workload control plane is a 2 GB `t3.small` with no swap (kubelet defaults to `failSwapOn=true`, so a swapfile stops kubelet from starting); that is workable for this demo but tight, so expect slower control-plane operations than a 4 GB instance. The RDS `db.t4g.micro` instance was created successfully on this plan. If your account is on the Free plan, check the AWS Billing console to see how the `$200` credit is being applied; RDS, EBS and public IPv4 charges may not be covered by Free Tier allowances, so do not leave the stack running.
 
 For a learning session, apply the stack, run the checks and demo, then run `bash infra/aws/scripts/aws-down.sh` (or manual teardown) the same day. The `$100` AWS Budget (`budget_limit_usd = "100"`) is an **email alert only** at 80% actual and 100% forecasted; it does not cap spending or charge your card. Treat it as an early warning and rely on teardown to stop the meter.
 
@@ -162,7 +165,7 @@ Collect these before the apply:
 - A contact email (`budget_alert_email`). It is used for AWS Budget alerts and also as the Let's Encrypt contact email (`acme_email`) when `acme_email` is empty. At least one of the two must be set.
 - Optional `budget_limit_usd` (default `100`; `"0"` skips budget creation while keeping `budget_alert_email` for Let's Encrypt).
 - Optional `api_hostname` (default empty -> `api.<EIP-with-dashes>.sslip.io`). Set a lowercase FQDN only if you create an A record pointing it at the manager EIP before bootstrap.
-- Optional instance sizing overrides (`manager_instance_type`, `rds_instance_class`); `t4g.small` is the Free-Tier-eligible default. The CAPI control-plane and worker types default to `t4g.small` in `infra/aws/capi/render-cluster.sh` (`CONTROL_PLANE_MACHINE_TYPE`/`WORKER_MACHINE_TYPE`).
+- Optional instance sizing overrides (`manager_instance_type`, `rds_instance_class`); `t4g.small` is the Free-Tier-eligible manager default. The CAPI control-plane and worker types default to `t3.small` (x86_64, matching CAPA's Ubuntu 24.04 AMIs) in `infra/aws/capi/render-cluster.sh` (`CONTROL_PLANE_MACHINE_TYPE`/`WORKER_MACHINE_TYPE`). Do not set those to `t4g.*` without also providing an arm64 AMI and a kubeadm install step.
 - Optional `availability_zones` override. By default Terraform selects the region's standard AZs (opt-in-not-required), which excludes Local Zones such as `ap-southeast-1-mnl-1a` because RDS and CAPA AMIs are not guaranteed there. Set `availability_zones = ["ap-southeast-1a", "ap-southeast-1b"]` if you want explicit AZs.
 ## 4. Phase 1: Terraform baseline (run on your laptop)
 
@@ -216,7 +219,7 @@ What Terraform creates (42 resources with the budget):
 - RDS PostgreSQL 17.12 (`ecommerce-workload-pg`, `db.t4g.micro`) in private subnets, with the master password managed by RDS in Secrets Manager.
 - Optional AWS Budget (default `$100`, alerts at 80% actual and 100% forecasted).
 
-No CloudFront distribution, cache policy, origin request policy, or ACM certificate is created. No AWS load balancer is created.
+No CloudFront distribution, cache policy, origin request policy, or ACM certificate is created. Terraform creates no load balancer; CAPA creates one internal classic ELB for the workload API server outside Terraform state (deleted with the CAPI cluster).
 
 The apply takes 10-20 minutes. If it fails midway, fix the cause and re-run `terraform plan`/`terraform apply`; resources are idempotent. Two failures seen on AWS Free plan accounts and already handled in the current code: `t4g.medium` rejected as not Free Tier eligible (defaults are now `t4g.small`), and EC2 rejecting security group rule descriptions containing apostrophes or angle brackets (sanitized).
 
@@ -308,7 +311,7 @@ bash infra/aws/scripts/deploy-app.sh
 
 - **preflight:** tools present; K3s `v1.34-v1.37`; `API_BASE_URL`/`API_HOSTNAME` consistent; DNS resolves to the manager EIP; HAProxy `:443` serves a trusted Let's Encrypt certificate (any HTTP code, 502/503 expected before the workload cluster); `:80` redirects to HTTPS; ACME probe returns 404; RDS TCP reachable; a CAPA Ubuntu 24.04 AMI exists for Kubernetes `v1.35.7` (currently `capa-ami-ubuntu-24.04-v1.35.7-...`).
 - **Step 1:** `clusterctl` and `clusterawsadm` install (version comparison strips a leading `v` because clusterawsadm prints `2.13.1` while clusterctl prints `v1.15.0`); `clusterawsadm` creates CloudFormation stack `cluster-api-provider-aws-sigs-k8s-io` (a few minutes); `clusterctl init` installs cert-manager, CAPI, kubeadm providers, and CAPA; four controller Deployments become Ready. If GitHub rate-limits downloads, set `GITHUB_TOKEN` and re-run.
-- **Step 2:** CAPA creates 1 control-plane and 3 worker EC2 instances (all `t4g.small`, public IPs, workload security group). `apply-cluster.sh` waits for the kubeconfig secret and writes `infra/aws/generated/ecommerce-workload.kubeconfig`. Expect Nodes `NotReady` until Calico in step 3.
+- **Step 2:** CAPA creates an internal classic ELB `ecommerce-workload-apiserver` plus 1 control-plane and 3 worker EC2 instances (all `t3.small` x86_64, public IPs, workload security group, 20 GB gp3 root volumes, no swap). `apply-cluster.sh` waits for the kubeconfig secret and writes `infra/aws/generated/ecommerce-workload.kubeconfig`. Expect Nodes `NotReady` until Calico in step 3.
 - **Step 3:** Calico becomes Ready; AWS CCM (applied by ClusterResourceSet) sets providerIDs and removes the uninitialized taint; all Nodes become `Ready`; NGF and metrics-server are installed; `kubectl top nodes` works.
 - **Step 4:** `init-rds.sh` connects to RDS with the `psql` client and the Secrets Manager master credentials, creates `gateway_db`, `inventory_db`, `payments_db`, users `gateway_app`, `inventory_app`, `payments_app`, stores generated app passwords in `infra/aws/generated/rds-app-credentials.env` (chmod 600), and creates Secrets in namespace `ecommerce`. Never commit that file.
 - **Step 5:** migration Jobs complete, Deployments roll out, HPAs and Gateway/NGF data plane appear, and the direct API answers on `https://$apiHost/healthz` (200).
@@ -322,7 +325,7 @@ bash infra/aws/scripts/install-cluster-autoscaler.sh
 # or rerun install-addons with: bash infra/aws/scripts/install-addons.sh --with-cluster-autoscaler
 ```
 
-This is optional and not live-tested; with small pods and three t4g.small workers, scale-up may not trigger unless the cluster is genuinely full. See the CAPI README for details.
+This is optional and not live-tested; with small pods and three t3.small workers, scale-up may not trigger unless the cluster is genuinely full. See the CAPI README for details.
 
 ## 6. Phase 3: make GHCR images pullable
 
@@ -464,7 +467,7 @@ What `aws-down.sh` does, in order:
 
 What `aws-up.sh` does, in order (each step is recorded in `infra/aws/generated/aws-up.state`, with logs under `infra/aws/generated/logs/`):
 
-1. `terraform`: `terraform init` + `terraform apply -auto-approve` (refuses to start if `budget_alert_email` is missing or `enable_budget = false` unless `--allow-no-budget`; warns if the budget limit is below the ~$128-130/month estimate).
+1. `terraform`: `terraform init` + `terraform apply -auto-approve` (refuses to start if `budget_alert_email` is missing or `enable_budget = false` unless `--allow-no-budget`; warns if the budget limit is below the ~$150-155/month estimate).
 2. `wait-manager`: waits for SSH, cloud-init, bootstrap completion, K3s Ready, HAProxy + trusted Let's Encrypt TLS on `127.0.0.1:443`, and `API_HOSTNAME` DNS resolving to the manager EIP.
 3. `sync-repo`: clones or fast-forwards the repo on the manager at `~/ecommerce-aws-gcp-azure`, copies `aws-outputs.env`, and stages `GHCR_TOKEN` over SSH stdin only if you exported it (removed after deploy, never logged).
 4. `preflight`, `install-capi-tools`, `render-cluster`, `apply-cluster`, `install-addons`, `init-rds`, `deploy-app`: the same steps as sections 5-6.
@@ -538,7 +541,10 @@ Stopping EC2 instances is **not** a full pause: stopped instances still bill EBS
 
 | Symptom | What to check |
 | --- | --- |
-| `terraform apply` says `The specified instance type is not eligible for Free Tier` | AWS Free plan only allows Free Tier eligible types. Keep `manager_instance_type = "t4g.small"` (default) and CAPI `t4g.small`; `t4g.medium` requires a Paid plan. |
+| `terraform apply` says `The specified instance type is not eligible for Free Tier` | AWS Free plan only allows Free Tier eligible types. Keep `manager_instance_type = "t4g.small"` (default) and CAPI `t3.small`; `t4g.medium` and `t3.medium` require a Paid plan. |
+| CAPI Machines stay `Provisioning`/`Pending`; CAPA logs `failed to find ami ... ownerID 819546954734` | CAPA's Ubuntu 24.04 AMIs are x86_64 only. Use x86_64 `t3.small` workload nodes (current default) and `preflight.sh` will confirm an x86_64 AMI; `t4g` nodes need a custom/Canonical arm64 AMI plus a kubeadm install step. |
+| CAPA logs `failed to run controlplane, APIServer ELB not available` or `unknown load balancer type "disabled"` | CAPA's kubeadm control plane needs an API-server ELB; `loadBalancerType: disabled` only works with externally managed control planes. Keep the template's `loadBalancerType: classic` + `scheme: internal` and do not hardcode `controlPlaneEndpoint`; CAPA writes the ELB DNS and CAPI syncs it. |
+| kubeadm init fails on the control plane with `running with swap on is not supported` | Kubelet defaults to `failSwapOn=true`. Do not add a swapfile to the CAPA Ubuntu nodes (the template has none); if you need swap on 2 GB nodes, patch kubelet configuration to set `failSwapOn: false` and use cgroup v2. |
 | EC2 rejects a security group rule description (`Invalid rule description`) | Descriptions may only use `a-zA-Z0-9. _-:/()#,@[]+=&;{}!$*` (no apostrophes or angle brackets). Current code sanitizes them; if you edited descriptions, remove those characters. |
 | `terraform plan` cannot find the key pair | Run `aws ec2 describe-key-pairs --region ap-southeast-1`. Either set `ssh_key_name`/`create_key_pair = true` with `ssh_public_key_path`, or reuse the existing name with `create_key_pair = false`. |
 | SSH to the manager times out or is refused | `admin_cidr` must be your current public IP `/32` (`curl -s https://checkip.amazonaws.com`). Update `terraform.tfvars` and run `terraform apply`; the manager SG allows 22 and 6443 only from it. |
@@ -574,6 +580,7 @@ Stopping EC2 instances is **not** a full pause: stopped instances still bill EBS
 
 - Manager IAM role uses `AdministratorAccess` for the demo so CAPA and `clusterawsadm` can create resources. For production, scope IAM down and use a remote Terraform backend with encryption and locking.
 - Single control-plane node; no HA. RDS is Single-AZ. Workload nodes have public IPs (cost included in the estimate). The manager is the single public entry point; if it fails, the workload cluster keeps running but the public API is down until the manager is restored.
+- The manager is arm64 (`t4g.small`, Canonical Ubuntu) while the workload nodes are x86_64 (`t3.small`, CAPA Ubuntu) because CAPA publishes its Ubuntu 24.04 AMIs for x86_64 only. The control plane is a 2 GB instance without swap, which is tight for production but adequate for this demo. The workload API server sits behind one internal classic ELB created by CAPA (outside Terraform state); the public entry point remains the manager HAProxy.
 - No CDN, WAF, or caching in front of the API. Let's Encrypt certificates renew via `certbot.timer`; there is no expiry monitoring, so check `openssl x509 ... -enddate` or `sudo certbot certificates` occasionally. A custom domain is more durable than the default `sslip.io` hostname (which depends on a third-party wildcard DNS service and the manager EIP).
 - CAPA v2.13.1 uses the CAPI v1beta1 provider contract. CAPI v1.15 still serves those APIs, but CAPI v1.16 removes them; upgrade CAPA and move manifests to v1beta2 before upgrading CAPI.
 - No Prometheus/Grafana stack is installed on AWS in this phase; the local observability stack remains in `infra/observability`. App `/metrics` endpoints are available if you add scraping later.

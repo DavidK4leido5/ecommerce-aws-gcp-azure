@@ -43,8 +43,8 @@ this revision).
                    |                                                  |       |
           +--------v--------------------------------------------------v-------v-------+
           |  CAPI/CAPA workload cluster (created by capi-dev, infra/aws/capi)         |
-          |  1x control plane t4g.small (kubeadm, :6443)                             |
-          |  gateway-md / inventory-md / payments-md (t4g.small)                      |
+          |  1x control plane t3.small x86_64 (kubeadm, :6443)                        |
+          |  gateway-md / inventory-md / payments-md (t3.small x86_64)                |
           |  NGINX Gateway Fabric NodePort :30080                                     |
           |  All nodes use WORKLOAD_SECURITY_GROUP_ID                                 |
           +--------------------------------+------------------------------------------+
@@ -66,9 +66,10 @@ CORS on the gateway allows `GITHUB_PAGES_ORIGIN`.
 |------|------|-------|
 | Storefront -> API | Browser -> `https://<API_HOSTNAME>:443` -> HAProxy TLS termination -> all workload nodes `<InternalIP>:30080` (NGF NodePort) -> ecommerce-gateway -> gRPC services | TLS >= 1.2, HTTP/2 + HTTP/1.1 via ALPN. Manager SG allows 443 from `0.0.0.0/0`. |
 | ACME HTTP-01 | Let's Encrypt -> `http://<API_HOSTNAME>/.well-known/acme-challenge/<token>` -> HAProxy `:80` -> local `acme-webroot` helper (127.0.0.1:8080) -> `/var/www/certbot` | All other HTTP paths get a `301` to `https://<host><request-uri>` (same path and query). Manager SG allows 80 from `0.0.0.0/0`. |
-| Workload control plane API | CAPI controllers / kubeadm / kubelet -> `https://<MANAGER_PUBLIC_DNS>:6443` -> manager private IP inside the VPC -> HAProxy `:6443` (TCP/TLS passthrough) -> control-plane machine `:6443` | TLS is terminated by the workload kube-apiserver; HAProxy never inspects or terminates it. |
+| Workload control plane API | CAPI controllers / kubeadm / kubelet -> internal classic ELB `ecommerce-workload-apiserver` (CAPA-created, scheme internal, workload SG, DNS in `Cluster.spec.controlPlaneEndpoint`) -> control-plane machine `:6443` | TLS is terminated by the workload kube-apiserver. The ELB is required by CAPA's kubeadm control plane and resolves to private IPs inside the VPC; 6443 is not open to 0.0.0.0/0. |
 | Manager local access to the EIP | CAPI controller pods -> `<MANAGER_PUBLIC_DNS>` -> EIP. The EIP is added to `lo` on the manager, so local connections stay local and hit HAProxy | Avoids relying on an internet hairpin; pods do not read the manager's `/etc/hosts`. Also lets the manager curl `https://<API_HOSTNAME>/` locally (sslip.io resolves to the EIP, which is local). |
-| Workload node -> API endpoint | kubeadm/kubelet resolve `<MANAGER_PUBLIC_DNS>` through a `/etc/hosts` entry injected by capi-dev's KubeadmConfigTemplates: `<MANAGER_PRIVATE_IP> <MANAGER_PUBLIC_DNS>` | Traffic stays in the VPC (source = private IP, allowed by "all from VPC CIDR"). No 0.0.0.0/0 rule on 6443. |
+| Workload node -> API endpoint | kubeadm/kubelet resolve the internal ELB DNS (private IPs inside the VPC); `<MANAGER_PUBLIC_DNS>` is still mapped to `<MANAGER_PRIVATE_IP>` in `/etc/hosts` for the admin HAProxy `:6443` path | Traffic stays in the VPC (source = private IP, allowed by "all from VPC CIDR"). No 0.0.0.0/0 rule on 6443. |
+| Admin -> workload API via manager | `https://<MANAGER_PUBLIC_DNS>:6443` -> manager EIP -> HAProxy `:6443` -> control-plane machine `:6443` | Admin/fallback path; kubeadm uses the internal ELB endpoint. `MANAGER_PUBLIC_DNS` and `MANAGER_PUBLIC_IP` are extra API server certSANs. |
 | Manager / pods -> RDS | Manager SG / workload SG -> RDS SG :5432 -> RDS private endpoint | App pods connect with `sslmode=require`. |
 | SSH | Admin -> manager EIP:22 and workload node public IPs:22 | Only `admin_cidr`. SSM Session Manager is an optional fallback on the manager. |
 | Certbot -> Let's Encrypt | Manager outbound HTTPS -> ACME API; Let's Encrypt inbound HTTP :80 for validation | Manager egress is open; no inbound SSH/key required for certbot. |
@@ -434,10 +435,16 @@ Behaviour:
 
 ### capi-dev integration checklist
 
-- `Cluster.spec.controlPlaneEndpoint` and `AWSCluster.spec.controlPlaneEndpoint`:
-  `host = MANAGER_PUBLIC_DNS`, `port = 6443` (unchanged).
-- Workload API server cert SANs must include `MANAGER_PUBLIC_DNS` (and
-  optionally `MANAGER_PUBLIC_IP`).
+- Leave `Cluster.spec.controlPlaneEndpoint` and `AWSCluster.spec.controlPlaneEndpoint`
+  unset: CAPA creates the internal classic ELB (`loadBalancerType: classic`,
+  `scheme: internal`) and writes the ELB DNS to `AWSCluster.spec.controlPlaneEndpoint`;
+  the CAPI Cluster controller copies it to `Cluster.spec.controlPlaneEndpoint`.
+  `loadBalancerType: disabled` is NOT viable for a kubeadm control plane in CAPA
+  v2.13.1 (machines fail with `APIServer ELB not available`, and LB attachment
+  rejects the disabled type).
+- Workload API server cert SANs must include `MANAGER_PUBLIC_DNS` and
+  `MANAGER_PUBLIC_IP` (kubeadm adds the ELB DNS automatically); these keep the
+  admin HAProxy `:6443` path usable.
 - KubeadmConfigTemplates (control plane and workers): ensure
   `<MANAGER_PRIVATE_IP> <MANAGER_PUBLIC_DNS>` is in `/etc/hosts` before kubeadm
   runs (idempotent append), so kubeadm/kubelet use the VPC private path.
@@ -468,31 +475,38 @@ Behaviour:
 ## 8. Cost estimate (ap-southeast-1, on-demand, USD, approx.)
 
 Based on AWS Price List data for ap-southeast-1 (December 2026) and the default
-sizing (1x t4g.small manager + 1x t4g.small control plane + 3x t4g.small workers).
-All five EC2 instances use t4g.small, which is Free Tier eligible; t4g.medium is
-optional on a Paid plan. Prices are approximate and exclude taxes/credits; verify
-in the AWS Pricing Calculator before applying.
+sizing (1x t4g.small arm64 manager + 1x t3.small x86_64 control plane + 3x t3.small
+x86_64 workers). All five EC2 instance types are Free Tier eligible; t4g.medium is
+optional on a Paid plan for the manager. The workload nodes use t3.small because
+CAPA's Ubuntu 24.04 AMIs (owner 819546954734) are published for x86_64 only; the
+manager uses a Canonical arm64 AMI. Prices are approximate and exclude taxes/credits;
+verify in the AWS Pricing Calculator before applying.
 
 | Item | Basis | Monthly (approx.) |
 |---|---|---|
-| Manager EC2 t4g.small | $0.0212/hr x 730 | $15.48 |
-| Workload control plane t4g.small | $0.0212/hr x 730 | $15.48 |
-| Workload workers 3x t4g.small | $0.0212/hr x 730 x 3 | $46.44 |
+| Manager EC2 t4g.small (arm64) | $0.0212/hr x 730 | $15.48 |
+| Workload control plane t3.small (x86_64) | $0.0228/hr x 730 | $16.64 |
+| Workload workers 3x t3.small (x86_64) | $0.0228/hr x 730 x 3 | $49.93 |
 | EBS gp3 (manager 30 GB + 4 nodes x 20 GB = 110 GB) | ~$0.096/GB-mo | $10.56 |
 | RDS db.t4g.micro PostgreSQL Single-AZ | $0.025/hr x 730 | $18.25 |
 | RDS gp3 storage 20 GB | ~$0.138/GB-mo | $2.76 |
+| Internal classic ELB for the workload API server (CAPA-managed) | ~$0.025-0.027/hr x 730 | ~$18-20 |
 | Public IPv4: manager EIP + 4 node public IPs | $0.005/hr x 730 x 5 | $18.25 |
 | Secrets Manager (RDS-managed master secret) | 1 secret | $0.40 |
 | Let's Encrypt certificate, certbot, sslip.io DNS | free | $0.00 |
 | CloudWatch/budget/data transfer | minimal for a demo | ~$0.00-2.00 |
-| **Total full stack** | | **~USD 125-130 / month** |
+| **Total full stack** | | **~USD 150-155 / month** |
 
 Budget: default `budget_limit_usd = "100"` with alerts at 80% actual and 100%
-forecasted. The full stack is roughly 125-130/month on-demand, so treat the alert
+forecasted. The full stack is roughly 150-155/month on-demand, so treat the alert
 as an early warning and set a limit that matches your tolerance. On a new AWS
 account using the Free plan, only Free Tier eligible instance types can launch;
-t4g.small is eligible and t4g.medium is not, which is why the defaults use
-t4g.small everywhere and the manager adds a 2 GB swapfile. A limit of `0` skips
+t4g.small, t3.small and t3.micro are eligible while t4g.medium and t3.medium are not,
+which is why the defaults use t4g.small for the manager and t3.small (x86_64, matching
+CAPA's AMIs) for the workload nodes. Workload nodes run without swap because kubelet
+defaults to `failSwapOn=true` (a swapfile stops kubelet from starting). CAPA also creates
+one internal classic ELB for the workload API server (outside Terraform state; included
+in the cost table above). A limit of `0` skips
 budget creation (useful while keeping `budget_alert_email` as the ACME email
 fallback). Destroy the stack when idle (`terraform destroy` + CAPI cluster
 deletion) or stop the manager to save its compute; RDS and EIP/public IPv4

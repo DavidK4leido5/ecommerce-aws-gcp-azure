@@ -5,7 +5,9 @@ aws-infra-dev under `infra/aws/terraform`) creates the VPC, public subnets, mana
 (K3s + HAProxy + certbot/Let's Encrypt), security groups and RDS PostgreSQL; this
 directory and `infra/aws/scripts` turn that infrastructure into a CAPI-managed workload
 cluster and deploy the ecommerce apps onto it, exposed as **self-hosted HTTPS** on the
-manager (the API is served directly by HAProxy; no CDN or AWS load balancer is involved).
+manager (the public API is served directly by HAProxy; no CDN). CAPA creates one
+internal classic ELB for the workload cluster's kubeadm API server (required by CAPA;
+it is not the public entry point).
 
 All commands below are run **on the manager EC2 instance** as the `ubuntu` user from a
 clone of this repository, except Terraform itself (run locally), the GitHub Pages
@@ -27,14 +29,14 @@ Manager EC2 (K3s v1.36.8+k3s1, arm64, Elastic IP) ------------------------------
   - HAProxy :80   -> ACME HTTP-01 (/.well-known/acme-challenge -> local webroot helper
                      acme-webroot.service 127.0.0.1:8080 -> /var/www/certbot)
                      + 301 redirect to https://API_HOSTNAME<request-uri> for all other paths
-  - HAProxy :6443 -> workload control-plane node :6443 (TLS passthrough)
+  - HAProxy :6443 -> workload control-plane node :6443 (admin path; TLS passthrough)
   - certbot + certbot.timer; cert bundle /etc/haproxy/certs/api.pem (LE fullchain+privkey)
   - K3s API on 127.0.0.1:6444
   - CAPI v1.15.0 + CAPA v2.13.1 controllers (namespaces capi-system, capa-system, ...)
   - CAPI objects in namespace "capi": Cluster/AWSCluster/KCP/MachineDeployments
   - Optional Cluster Autoscaler (namespace cluster-autoscaler)
              |                                 ^
-             | EC2 RunInstances / ELB-free    | kubectl + clusterctl (workload kubeconfig)
+             | EC2 RunInstances + internal ELB | kubectl + clusterctl (workload kubeconfig)
              v                                 |
 Workload cluster "ecommerce-workload" (K8s v1.35.7, kubeadm on CAPA Ubuntu 24.04 x86_64 AMIs)
   - 1 control plane  t3.small  ("ecommerce-workload-control-plane")
@@ -52,12 +54,18 @@ Amazon RDS PostgreSQL (private subnets, Terraform-managed)
 ```
 
 Manager and workload nodes live in the same Terraform VPC, so all node <-> manager
-traffic stays in the VPC. `controlPlaneEndpoint.host` is `MANAGER_PUBLIC_DNS`
-(the EIP public DNS name). The manager maps that name to `MANAGER_PRIVATE_IP` in
-`/etc/hosts` (and routes the EIP to loopback), and every workload node gets the same
-`/etc/hosts` entry in its `preKubeadmCommands`. The DNS name is also a certSAN of the
-API server, so TLS works for the control-plane endpoint from nodes, manager and laptops.
-The **API** endpoint is separate: `https://API_HOSTNAME` (default
+traffic stays in the VPC. The kubeadm control-plane endpoint is an **internal classic
+ELB created by CAPA** (`ecommerce-workload-apiserver`, scheme `internal`) in the two
+public subnets; it uses `WORKLOAD_SECURITY_GROUP_ID` and its DNS name is written by
+CAPA to `AWSCluster.spec.controlPlaneEndpoint` and copied to
+`Cluster.spec.controlPlaneEndpoint`. The DNS name resolves to private IPs inside the
+VPC for kubeadm/kubelet on the manager and workload nodes, and kubeadm adds it to the
+API server certificate SANs. The manager and workload nodes still map
+`MANAGER_PUBLIC_DNS` to `MANAGER_PRIVATE_IP` in `/etc/hosts` (and the manager routes
+the EIP to loopback) so the HAProxy `:6443` admin path and the
+`MANAGER_PUBLIC_DNS`/`MANAGER_PUBLIC_IP` certSANs keep working; kubeadm itself uses
+the ELB endpoint.
+The **public API** endpoint is separate: `https://API_HOSTNAME` (default
 `api.<EIP-with-dashes>.sslip.io`) is served by HAProxy on the manager with a Let's
 Encrypt certificate; HAProxy proxies plain HTTP to NGF on the workload nodes.
 
@@ -104,8 +112,10 @@ profile. The CCM image is `registry.k8s.io/provider-aws/cloud-controller-manager
 Terraform (aws-infra-dev) owns: VPC 10.30.0.0/16, public subnets 10.30.0.0/24 + 10.30.1.0/24
 (2 AZs, public IPs, no NAT), private DB subnets, manager EC2 + EIP, SSH key pair, RDS
 PostgreSQL (private), the security groups, and the manager bootstrap (K3s, Helm, AWS CLI,
-HAProxy with :80/:443/:6443, certbot + Let's Encrypt certificate/renewal). The API is
-served directly by HAProxy; there is no AWS load balancer or CDN in front of it.
+HAProxy with :80/:443/:6443, certbot + Let's Encrypt certificate/renewal). The public
+API is served directly by HAProxy; there is no CDN in front of it. CAPA creates one
+internal classic ELB for the workload kubeadm API server (outside Terraform state,
+deleted with the cluster); Terraform itself creates no load balancer.
 
 Required Terraform outputs (in `infra/aws/generated/aws-outputs.env`):
 `AWS_REGION`, `CLUSTER_NAME` (must be `ecommerce-workload`), `VPC_ID`,
@@ -153,10 +163,15 @@ API contract with Terraform (already implemented by aws-infra-dev, verify before
   CAPA's subnet chooser defaults to `FilterPrivate()` when `publicIP` is unset, which
   would fail with "no subnets available" on a public-only VPC; setting `publicIP: true`
   also explicitly requests a public IP on launch (matching `map_public_ip_on_launch=true`).
-* **No AWS load balancer** is created: `AWSCluster.spec.controlPlaneLoadBalancer.loadBalancerType=disabled`
-  plus an explicit `controlPlaneEndpoint` makes CAPA wait for the external endpoint
-  (manager EIP:6443) instead of provisioning an NLB/ELB. This avoids extra cost and the
-  need to expose a public LB; the API is served by HAProxy on the manager instead.
+* **One internal classic ELB for the kubeadm API server**: `loadBalancerType: classic`
+  with `scheme: internal` (no hardcoded `controlPlaneEndpoint`; CAPA writes the ELB DNS
+  and CAPI syncs it into the Cluster). CAPA v2.13.1 cannot create a kubeadm control-plane
+  machine with `loadBalancerType: disabled`: machine creation fails with
+  `APIServer ELB not available` and LB attachment rejects the disabled type (that mode
+  is for externally managed control planes such as EKS). With `securityGroupOverrides`
+  mapping `apiserver-lb`/`lb` to the workload SG, the ELB uses the workload SG, so 6443
+  is reachable only from the VPC and `admin_cidr` (no public API exposure, no 0.0.0.0/0
+  rule). The ELB costs roughly $18-20/month and is deleted with the CAPI cluster.
 * **HAProxy sync** (cloud-init, owned by aws-infra-dev): systemd timer
   `haproxy-sync.timer` every 10s runs `haproxy-sync.sh` with
   `KUBECONFIG=/etc/rancher/k3s/k3s.yaml`, reads
@@ -270,16 +285,18 @@ Optional step: `bash infra/aws/scripts/install-cluster-autoscaler.sh` (or pass
    `infra/aws/capi/templates/cluster.yaml.tpl` into
    `infra/aws/generated/capi-rendered/cluster.yaml` with envsubst (fails on unresolved
    placeholders or malformed outputs), then `kubectl apply -f`. Expect CAPA to create:
+   1 internal classic ELB (`ecommerce-workload-apiserver`, scheme internal, workload SG),
    1 control-plane t3.small + 3 worker t3.small EC2 instances (x86_64, public IPs,
-   workload SG, Ubuntu 24.04 CAPA AMIs); no load balancer, no CAPA-created security
-   groups. No swap is configured: kubelet defaults to `failSwapOn=true`, so a swapfile
-   would stop kubelet from starting; the 2 GB instances run without swap.
+   workload SG, Ubuntu 24.04 CAPA AMIs); no CAPA-created security groups. No swap is
+   configured: kubelet defaults to `failSwapOn=true`, so a swapfile would stop kubelet
+   from starting; the 2 GB instances run without swap.
    `apply-cluster.sh` waits for the `ecommerce-workload-kubeconfig` secret and
    `clusterctl get kubeconfig ecommerce-workload -n capi` to succeed, writes
    `infra/aws/generated/ecommerce-workload.kubeconfig` and checks `/readyz`.
-   At this point the API is reachable through the manager EIP:6443; Nodes may still be
-   NotReady until Calico is installed in step 3. The CCM CRS is applied automatically as
-   soon as the kubeconfig secret exists.
+   The kubeadm/API endpoint is the ELB DNS (`AWSCluster.spec.controlPlaneEndpoint`); the
+   manager HAProxy `:6443` remains an admin path. Nodes may still be NotReady until
+   Calico is installed in step 3. The CCM CRS is applied automatically as soon as the
+   kubeconfig secret exists.
 3. **install-addons.sh** - applies pinned Calico v3.33.1 to the workload cluster, waits
    for the `aws-cloud-controller-manager` DaemonSet (CRS) and for all nodes `Ready`
    with providerIDs, applies Gateway API v1.7.0 CRDs, installs NGF chart 2.9.2 with
