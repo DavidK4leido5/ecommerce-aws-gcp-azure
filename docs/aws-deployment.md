@@ -1,6 +1,6 @@
 # AWS Deployment Guide
 
-This guide takes the ecommerce showcase from the local Docker Desktop stack to a self-hosted AWS deployment:
+This guide takes the ecommerce showcase from the local Docker Desktop stack to a self-hosted AWS deployment. It was exercised end to end in a live AWS account on 2026-12-17 (see the root README validation note).
 
 - **Storefront (frontend):** static site on GitHub Pages, deployed by GitHub Actions.
 - **API:** self-hosted HTTPS directly on the manager EC2 (HAProxy + Let's Encrypt), forwarded to NGINX Gateway Fabric on a CAPI/CAPA workload cluster. No CloudFront or CDN. CAPA creates one internal classic ELB for the workload cluster's kubeadm API server (required by CAPA's kubeadm control plane); it is not the public entry point.

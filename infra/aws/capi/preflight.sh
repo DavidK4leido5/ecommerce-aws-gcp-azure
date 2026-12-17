@@ -89,7 +89,8 @@ fi
 # api.<EIP-with-dashes>.sslip.io; a custom api_hostname needs an A record -> MANAGER_PUBLIC_IP.
 # HAProxy :443 terminates TLS with the Let's Encrypt certificate for API_HOSTNAME and
 # proxies to workload nodes :30080; :80 serves ACME HTTP-01 and redirects to HTTPS.
-# The API is served directly by HAProxy; there is no AWS load balancer or CDN for it.
+# The public API is served directly by HAProxy (no CDN); CAPA creates one internal classic
+# ELB for the workload kubeadm API server (not the public entry point).
 API_BASE_URL="${API_BASE_URL%/}"
 EXPECTED_API_BASE="https://${API_HOSTNAME}"
 BOOTSTRAP_LOG="${BOOTSTRAP_LOG:-/var/log/ecommerce-bootstrap.log}"
