@@ -4,7 +4,7 @@
 # budget_limit_usd > 0. A limit of "0" disables budget creation (useful to keep
 # the email setting while opting out); AWS Budgets requires a positive limit.
 #
-# Full-stack demo estimate is roughly USD 150-165/month on-demand (see README);
+# Full-stack demo estimate is roughly USD 125-130/month on-demand (see README);
 # the default 100 USD budget with 80% actual / 100% forecasted alerts gives an
 # early warning. Adjust budget_limit_usd as needed.
 

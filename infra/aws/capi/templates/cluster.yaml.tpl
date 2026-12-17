@@ -75,7 +75,7 @@ ${PUBLIC_SUBNETS_YAML}
       controlplane: ${WORKLOAD_SECURITY_GROUP_ID}
       node: ${WORKLOAD_SECURITY_GROUP_ID}
 ---
-# Single control plane (t4g.medium) managed by KCP.
+# Single control plane (t4g.small, Free Tier eligible) managed by KCP.
 # apiServer.certSANs includes the EIP public DNS name and the EIP itself so TLS verifies
 # for both the DNS endpoint and direct-IP debugging. Kubelet uses the external AWS CCM
 # (cloud-provider=external), which is installed by the ClusterResourceSet below.

@@ -28,7 +28,7 @@ this revision).
   (Let's Encrypt cert, HTTP/2)   |                                       |
           | TCP 443              |                            +----------v-----------+
           v                      v                            |  Manager EC2         |
-  +------------------------------------------+                |  t4g.medium Ubuntu   |
+  +------------------------------------------+                |  t4g.small  Ubuntu   |
   |  Manager EC2 - public edge               |                |  24.04 arm64         |
   |  HAProxy *:443  TLS termination          |                |  EIP + instance role |
   |    cert: /etc/haproxy/certs/api.pem      |                |  (Admin + SSM)       |
@@ -43,7 +43,7 @@ this revision).
                    |                                                  |       |
           +--------v--------------------------------------------------v-------v-------+
           |  CAPI/CAPA workload cluster (created by capi-dev, infra/aws/capi)         |
-          |  1x control plane t4g.medium (kubeadm, :6443)                            |
+          |  1x control plane t4g.small (kubeadm, :6443)                             |
           |  gateway-md / inventory-md / payments-md (t4g.small)                      |
           |  NGINX Gateway Fabric NodePort :30080                                     |
           |  All nodes use WORKLOAD_SECURITY_GROUP_ID                                 |
@@ -460,15 +460,16 @@ Behaviour:
 
 ## 8. Cost estimate (ap-southeast-1, on-demand, USD, approx.)
 
-Based on AWS Price List data for ap-southeast-1 (December 2026) and capi-dev's
-workload sizing (1x t4g.medium control plane + 3x t4g.small workers). Prices are
-approximate and exclude taxes/free-tier/credits; verify in the AWS Pricing
-Calculator before applying.
+Based on AWS Price List data for ap-southeast-1 (December 2026) and the default
+sizing (1x t4g.small manager + 1x t4g.small control plane + 3x t4g.small workers).
+All five EC2 instances use t4g.small, which is Free Tier eligible; t4g.medium is
+optional on a Paid plan. Prices are approximate and exclude taxes/credits; verify
+in the AWS Pricing Calculator before applying.
 
 | Item | Basis | Monthly (approx.) |
 |---|---|---|
-| Manager EC2 t4g.medium | $0.0424/hr x 730 | $30.95 |
-| Workload control plane t4g.medium | $0.0424/hr x 730 | $30.95 |
+| Manager EC2 t4g.small | $0.0212/hr x 730 | $15.48 |
+| Workload control plane t4g.small | $0.0212/hr x 730 | $15.48 |
 | Workload workers 3x t4g.small | $0.0212/hr x 730 x 3 | $46.44 |
 | EBS gp3 (manager 30 GB + 4 nodes x 20 GB = 110 GB) | ~$0.096/GB-mo | $10.56 |
 | RDS db.t4g.micro PostgreSQL Single-AZ | $0.025/hr x 730 | $18.25 |
@@ -477,11 +478,14 @@ Calculator before applying.
 | Secrets Manager (RDS-managed master secret) | 1 secret | $0.40 |
 | Let's Encrypt certificate, certbot, sslip.io DNS | free | $0.00 |
 | CloudWatch/budget/data transfer | minimal for a demo | ~$0.00-2.00 |
-| **Total full stack** | | **~USD 155-160 / month** |
+| **Total full stack** | | **~USD 125-130 / month** |
 
 Budget: default `budget_limit_usd = "100"` with alerts at 80% actual and 100%
-forecasted; the full stack exceeds 100/month on-demand, so treat it as an early
-warning and set a limit that matches your tolerance. A limit of `0` skips
+forecasted. The full stack is roughly 125-130/month on-demand, so treat the alert
+as an early warning and set a limit that matches your tolerance. On a new AWS
+account using the Free plan, only Free Tier eligible instance types can launch;
+t4g.small is eligible and t4g.medium is not, which is why the defaults use
+t4g.small everywhere and the manager adds a 2 GB swapfile. A limit of `0` skips
 budget creation (useful while keeping `budget_alert_email` as the ACME email
 fallback). Destroy the stack when idle (`terraform destroy` + CAPI cluster
 deletion) or stop the manager to save its compute; RDS and EIP/public IPv4

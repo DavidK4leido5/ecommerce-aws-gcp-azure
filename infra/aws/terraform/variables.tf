@@ -136,9 +136,9 @@ variable "availability_zones" {
 # ---------------------------------------------------------------------------
 
 variable "manager_instance_type" {
-  description = "Manager EC2 instance type (arm64; runs K3s + CAPI controllers)."
+  description = "Manager EC2 instance type (arm64; runs K3s + CAPI controllers). Default t4g.small (2 GB, Free Tier eligible) with a 2 GB swapfile added by bootstrap; set t4g.medium for 4 GB on a paid account."
   type        = string
-  default     = "t4g.medium"
+  default     = "t4g.small"
 }
 
 variable "manager_ami_id" {

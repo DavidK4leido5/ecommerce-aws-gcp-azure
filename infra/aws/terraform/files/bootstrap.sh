@@ -79,6 +79,21 @@ else
   log "WARN: instance public IPv4 is not yet $MANAGER_PUBLIC_IP (EIP association still propagating); will still try certificate issuance"
 fi
 
+# --- 1b. Swap for the 2 GB manager (K3s + CAPI/CAPA controllers) -----------------
+# The default manager is t4g.small (2 GB, Free Tier eligible). A 2 GB swapfile
+# keeps the K3s API and CAPI controllers comfortable; it also works on t4g.medium.
+if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/swapfile'; then
+  if [ ! -f /swapfile ]; then
+    log "creating 2G swapfile /swapfile"
+    fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
+    chmod 0600 /swapfile
+    mkswap /swapfile >/dev/null
+  fi
+  swapon /swapfile || log "WARN: could not enable /swapfile"
+fi
+grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+sysctl -q vm.swappiness=20 2>/dev/null || true
+
 # --- 2. Directories, ACME webroot helper, bootstrap TLS certificate --------------
 install -d -m 0700 "$CERT_DIR"
 install -d -m 0755 "$ACME_WEBROOT" "${ACME_WEBROOT}/.well-known/acme-challenge"

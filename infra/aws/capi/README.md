@@ -37,7 +37,7 @@ Manager EC2 (K3s v1.36.8+k3s1, arm64, Elastic IP) ------------------------------
              | EC2 RunInstances / ELB-free    | kubectl + clusterctl (workload kubeconfig)
              v                                 |
 Workload cluster "ecommerce-workload" (K8s v1.35.7, kubeadm on CAPA Ubuntu 24.04 AMIs)
-  - 1 control plane  t4g.medium  ("ecommerce-workload-control-plane")
+  - 1 control plane  t4g.small  ("ecommerce-workload-control-plane")
   - gateway-md   t4g.small  min 1 max 2
   - inventory-md t4g.small  min 1 max 3
   - payments-md  t4g.small  min 1 max 1
@@ -263,7 +263,7 @@ Optional step: `bash infra/aws/scripts/install-cluster-autoscaler.sh` (or pass
    `infra/aws/capi/templates/cluster.yaml.tpl` into
    `infra/aws/generated/capi-rendered/cluster.yaml` with envsubst (fails on unresolved
    placeholders or malformed outputs), then `kubectl apply -f`. Expect CAPA to create:
-   1 control-plane t4g.medium + 3 worker t4g.small EC2 instances (public IPs, workload
+   1 control-plane t4g.small + 3 worker t4g.small EC2 instances (public IPs, workload
    SG, Ubuntu 24.04 CAPA AMIs); no load balancer, no CAPA-created security groups.
    `apply-cluster.sh` waits for the `ecommerce-workload-kubeconfig` secret and
    `clusterctl get kubeconfig ecommerce-workload -n capi` to succeed, writes
@@ -472,7 +472,7 @@ run.
    hostname: re-run `terraform apply`, re-issue the cert (bootstrap runs automatically),
    update the GitHub `API_BASE_URL` variable and re-run Pages. The manager is the single
    TLS termination point and a single point of failure for the API.
-5. **Single control plane**: 1 x t4g.medium means a control-plane replacement or AZ
+5. **Single control plane**: 1 x t4g.small means a control-plane replacement or AZ
    event causes API downtime until KCP recreates it. Fine for a learning/demo cluster;
    raise `KubeadmControlPlane.spec.replicas` to 3 for production (needs 3 subnets/AZs or
    multi-AZ public subnets; HAProxy tolerates multiple backends).

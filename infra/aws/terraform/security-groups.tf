@@ -55,7 +55,7 @@ resource "aws_vpc_security_group_ingress_rule" "manager_ssh_admin" {
 
 resource "aws_vpc_security_group_ingress_rule" "manager_http_public" {
   security_group_id = aws_security_group.manager.id
-  description       = "HTTP 80 from the internet: Let's Encrypt HTTP-01 challenge (/.well-known/acme-challenge/) and 301 redirect to HTTPS"
+  description       = "HTTP 80 from the internet: ACME HTTP-01 challenge (/.well-known/acme-challenge/) and 301 redirect to HTTPS"
   ip_protocol       = "tcp"
   from_port         = local.haproxy_http_port
   to_port           = local.haproxy_http_port
@@ -64,7 +64,7 @@ resource "aws_vpc_security_group_ingress_rule" "manager_http_public" {
 
 resource "aws_vpc_security_group_ingress_rule" "manager_https_public" {
   security_group_id = aws_security_group.manager.id
-  description       = "HTTPS 443 from the internet: public API endpoint (HAProxy TLS termination with the Let's Encrypt certificate for API_HOSTNAME)"
+  description       = "HTTPS 443 from the internet: public API endpoint (HAProxy TLS termination with the ACME certificate for API_HOSTNAME)"
   ip_protocol       = "tcp"
   from_port         = local.haproxy_https_port
   to_port           = local.haproxy_https_port
@@ -101,7 +101,7 @@ resource "aws_security_group" "workload" {
 
 resource "aws_vpc_security_group_ingress_rule" "workload_from_vpc_all" {
   security_group_id = aws_security_group.workload.id
-  description       = "All protocols from the VPC CIDR (manager HAProxy/CAPI -> 6443/30080/22, RDS clients, cluster traffic)"
+  description       = "All protocols from the VPC CIDR (manager HAProxy/CAPI to 6443/30080/22, RDS clients, cluster traffic)"
   ip_protocol       = "-1"
   cidr_ipv4         = var.vpc_cidr
 }

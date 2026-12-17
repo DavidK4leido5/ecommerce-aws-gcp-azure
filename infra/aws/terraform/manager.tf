@@ -1,4 +1,4 @@
-# Manager EC2 instance: Ubuntu 24.04 LTS arm64 (t4g.medium) running K3s (CAPI
+# Manager EC2 instance: Ubuntu 24.04 LTS arm64 (t4g.small default; t4g.medium optional) running K3s (CAPI
 # management cluster), HAProxy (public HTTPS :443 + HTTP :80 ACME/redirect + :6443
 # pass-through), certbot (Let's Encrypt), Helm, AWS CLI v2, psql client and the
 # CAPI tooling prerequisites. The instance profile is attached before boot so CAPA
