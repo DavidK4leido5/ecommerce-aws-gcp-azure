@@ -46,7 +46,7 @@ Checkout saga: create order -> reserve stock -> create payment -> confirm stock 
 
 ## AWS deployment
 
-The AWS path is implemented in this repo and run with CLI + Terraform, not the console. Start with the step-by-step [AWS deployment guide](docs/aws-deployment.md); the component details live in [infra/aws/terraform/README.md](infra/aws/terraform/README.md), [infra/aws/capi/README.md](infra/aws/capi/README.md), and [infra/aws/addons/README.md](infra/aws/addons/README.md).
+The AWS path is implemented in this repo and run with CLI + Terraform, not the console. Visual map of the AWS components and connections: [docs/aws-infrastructure-map.png](docs/aws-infrastructure-map.png). Start with the step-by-step [AWS deployment guide](docs/aws-deployment.md); the component details live in [infra/aws/terraform/README.md](infra/aws/terraform/README.md), [infra/aws/capi/README.md](infra/aws/capi/README.md), and [infra/aws/addons/README.md](infra/aws/addons/README.md).
 
 - **Storefront:** GitHub Pages at `https://davidk4leido5.github.io/ecommerce-aws-gcp-azure/`, deployed by `.github/workflows/frontend-pages.yml`. The API base is configured with the `API_BASE_URL` repository variable (`terraform output -raw api_base_url`).
 - **Images:** `.github/workflows/images.yml` builds and pushes `ghcr.io/davidk4leido5/ecommerce-{gateway,inventory,payments}:latest` to GHCR (make the packages public, or provide a `read:packages` token).

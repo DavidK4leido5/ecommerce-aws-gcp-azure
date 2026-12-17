@@ -10,6 +10,10 @@ This guide takes the ecommerce showcase from the local Docker Desktop stack to a
 
 You run every AWS step yourself from the CLI. The repository provides Terraform, CAPI/CAPA manifests, bootstrap scripts, one-command lifecycle scripts, and GitHub Actions workflows. Only two things happen outside the CLI/Terraform workflow: creating the IAM access key (bootstrap credential) and toggling GHCR package visibility in GitHub (or supplying a pull token).
 
+**Architecture map:** [docs/aws-infrastructure-map.png](aws-infrastructure-map.png) (visual map of every component and connection; editable source in [docs/aws-infrastructure-map.html](aws-infrastructure-map.html)). It includes the Cluster Autoscaler EC2 node-scaling chain, whose live verification is still pending.
+
+![AWS infrastructure map](aws-infrastructure-map.png)
+
 Deep-dive references:
 
 - [infra/aws/terraform/README.md](../infra/aws/terraform/README.md): resources, security groups, TLS/certbot, cost, state, troubleshooting.
