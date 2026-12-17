@@ -120,6 +120,12 @@ done
 # --- 5. Initialize CAPI/CAPA providers on the manager K3s cluster -----------------
 # CAPI v1.15.0 core contract is v1beta2; it remains compatible with v1beta1 providers,
 # and CAPA v2.13.1 advertises the v1beta1 contract. clusterctl verifies this pairing.
+# clusterctl's AWS infrastructure provider requires the bootstrap credentials as a
+# base64-encoded blob in AWS_B64ENCODED_CREDENTIALS (it stores them in the
+# capa-manager-bootstrap-credentials secret for the CAPA controllers).
+log "encoding bootstrap AWS credentials for clusterctl (AWS_B64ENCODED_CREDENTIALS)..."
+AWS_B64ENCODED_CREDENTIALS="$(clusterawsadm bootstrap credentials encode-as-profile)"
+export AWS_B64ENCODED_CREDENTIALS
 log "initializing CAPI ${CAPI_VERSION} + CAPA ${CAPA_VERSION} on the manager cluster..."
 clusterctl init \
   --core "cluster-api:${CAPI_VERSION}" \

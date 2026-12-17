@@ -255,6 +255,9 @@ Optional step: `bash infra/aws/scripts/install-cluster-autoscaler.sh` (or pass
    from GitHub release assets (pin via `CAPI_VERSION`/`CAPA_VERSION` to change), runs
    `clusterawsadm bootstrap iam create-cloudformation-stack --region $AWS_REGION`
    (CloudFormation stack `cluster-api-provider-aws-sigs-k8s-io`, a few minutes), then
+   exports `AWS_B64ENCODED_CREDENTIALS="$(clusterawsadm bootstrap credentials encode-as-profile)"`
+   (required by clusterctl for the AWS provider; without it `clusterctl init` fails with
+   `value for variables [AWS_B64ENCODED_CREDENTIALS] is not set`), runs
    `clusterctl init --core cluster-api:v1.15.0 --bootstrap kubeadm:v1.15.0 --control-plane kubeadm:v1.15.0 --infrastructure aws:v2.13.1`
    (installs cert-manager v1.21.x if absent) and waits for the four controller
    Deployments. Re-running is safe: matching tool versions are skipped, the CFN stack is

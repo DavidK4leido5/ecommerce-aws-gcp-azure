@@ -3,16 +3,16 @@
 This guide takes the ecommerce showcase from the local Docker Desktop stack to a self-hosted AWS deployment:
 
 - **Storefront (frontend):** static site on GitHub Pages, deployed by GitHub Actions.
-- **API:** CloudFront HTTPS endpoint -> manager HAProxy -> NGINX Gateway Fabric on a CAPI/CAPA workload cluster.
+- **API:** self-hosted HTTPS directly on the manager EC2 (HAProxy + Let's Encrypt), forwarded to NGINX Gateway Fabric on a CAPI/CAPA workload cluster. No CloudFront, no managed load balancer, no CDN.
 - **Microservices:** `gateway`, `inventory`, and `payments` on a self-hosted kubeadm cluster created with Cluster API (CAPI) and Cluster API Provider AWS (CAPA).
 - **Database:** Amazon RDS for PostgreSQL in private subnets, with the master password managed in Secrets Manager.
 - **Images:** built and published to GHCR by GitHub Actions (`ghcr.io/davidk4leido5/ecommerce-*:latest`).
 
-You run every AWS step yourself from the CLI. The repository provides Terraform, CAPI/CAPA manifests, bootstrap scripts, and GitHub Actions workflows. Only two things happen outside the CLI/Terraform workflow: creating the IAM access key (bootstrap credential) and toggling GHCR package visibility in GitHub.
+You run every AWS step yourself from the CLI. The repository provides Terraform, CAPI/CAPA manifests, bootstrap scripts, one-command lifecycle scripts, and GitHub Actions workflows. Only two things happen outside the CLI/Terraform workflow: creating the IAM access key (bootstrap credential) and toggling GHCR package visibility in GitHub (or supplying a pull token).
 
 Deep-dive references:
 
-- [infra/aws/terraform/README.md](../infra/aws/terraform/README.md): resources, security groups, cost, state, troubleshooting.
+- [infra/aws/terraform/README.md](../infra/aws/terraform/README.md): resources, security groups, TLS/certbot, cost, state, troubleshooting.
 - [infra/aws/capi/README.md](../infra/aws/capi/README.md): CAPI/CAPA versions, add-ons, run order, risks.
 - [infra/aws/addons/README.md](../infra/aws/addons/README.md): NGF and Cluster Autoscaler add-on details.
 - [README.md](../README.md): local stack, tests, architecture overview.
@@ -26,19 +26,20 @@ GitHub Actions: frontend-pages.yml ---> GitHub Pages (https://davidk4leido5.gith
 Browser (GitHub Pages, HTTPS)
    |  fetch API_BASE_URL + /api/...  (CORS_ORIGINS = GitHub Pages origin)
    v
-CloudFront HTTPS endpoint (default *.cloudfront.net certificate, no caching)
-   |  HTTP :80 to manager EIP public DNS
+https://api.<manager-eip-with-dashes>.sslip.io   (or custom api_hostname, Let's Encrypt cert)
+   |  TCP 443 -> manager Elastic IP
    v
-Manager EC2 (t4g.medium, Ubuntu 24.04 arm64, Elastic IP, K3s v1.36.8+k3s1)
-   - HAProxy :80   -> all workload nodes :30080 (NGF NodePort)
+Manager EC2 (t4g.small, Ubuntu 24.04 arm64, Elastic IP, K3s v1.36.8+k3s1)
+   - HAProxy :443  TLS termination (certbot/Let's Encrypt cert) -> all workload nodes :30080
+   - HAProxy :80   ACME HTTP-01 webroot (/.well-known/acme-challenge/) + 301 redirect to HTTPS
    - HAProxy :6443 -> workload control plane :6443 (TLS passthrough)
    - K3s API on 127.0.0.1:6444, CAPI v1.15.0 + CAPA v2.13.1 controllers
-   - clusterctl / clusterawsadm / helm / aws CLI / psql installed on first boot
-   - CAPI objects live in namespace 'capi'
+   - clusterctl / clusterawsadm / helm / aws CLI / psql client / certbot installed on first boot
+   - CAPI objects live in namespace 'capi'; 2 GB swapfile for the 2 GB instance
    |  CAPI/CAPA creates and manages EC2 instances; no AWS load balancer
    v
 Workload cluster ecommerce-workload (Kubernetes v1.35.7, Ubuntu 24.04 arm64 AMIs)
-   - 1 control plane  t4g.medium  (kubeadm)
+   - 1 control plane  t4g.small   (kubeadm)
    - gateway-md       t4g.small   min 1, max 2
    - inventory-md     t4g.small   min 1, max 3
    - payments-md      t4g.small   min 1, max 1
@@ -50,91 +51,103 @@ Workload cluster ecommerce-workload (Kubernetes v1.35.7, Ubuntu 24.04 arm64 AMIs
 Amazon RDS PostgreSQL 17.12 (db.t4g.micro, 20 GB gp3, private DB subnets, Secrets Manager password)
 ```
 
-Network layout: VPC `10.30.0.0/16`; public subnets `10.30.0.0/24` and `10.30.1.0/24` (manager + workload nodes, public IPs, no NAT); private DB subnets `10.30.10.0/24` and `10.30.11.0/24`. Security groups allow only the traffic described in the Terraform README; no ingress rule uses `0.0.0.0/0`.
+Network layout: VPC `10.30.0.0/16`; public subnets `10.30.0.0/24` and `10.30.1.0/24` (manager + workload nodes, public IPs, no NAT); private DB subnets `10.30.10.0/24` and `10.30.11.0/24`. Security groups allow only the traffic described in the Terraform README; no ingress rule uses `0.0.0.0/0` except HAProxy `:80` (ACME + redirect) and `:443` (public API), which must be reachable from the internet.
 
-How traffic reaches the workload cluster without an AWS load balancer:
+### How traffic reaches the workload cluster without an AWS load balancer or CDN
 
-- The CAPI control plane endpoint is the manager public DNS name on port 6443. Inside the VPC, the manager and workload nodes map that name to the manager private IP via `/etc/hosts`; on the manager the Elastic IP is also added to loopback. HAProxy owns `:6443` and forwards to the control-plane Machine on `:6443`.
-- HAProxy owns `:80` and forwards to every CAPI Machine on `:30080`, the NGF NodePort. CloudFront's origin is the manager EIP public DNS over HTTP/80.
-- AWS Cloud Controller Manager is required because kubelets run with `cloud-provider: external`; the CCM sets each Node providerID so CAPI can match Nodes to Machines and untaints them.
+- The CAPI control plane endpoint is the manager's public DNS name on port 6443. Inside the VPC, the manager and workload nodes map that name to the manager private IP via `/etc/hosts`; on the manager the Elastic IP is also added to loopback. HAProxy owns `:6443` and forwards to the control-plane Machine's private IP on `:6443`.
+- HAProxy owns `:443`, terminates TLS with the Let's Encrypt certificate for `API_HOSTNAME` (`/etc/haproxy/certs/api.pem`), and forwards HTTP to every CAPI Machine's private IP on `:30080`, the NGF NodePort. CloudFront is not used.
+- HAProxy owns `:80`, serves `/.well-known/acme-challenge/*` from `/var/www/certbot` (via the `acme-webroot.service` helper on `127.0.0.1:8080`) for Let's Encrypt HTTP-01, and 301-redirects every other request to `https://<host><path>`.
+- The public API hostname is derived from the manager Elastic IP by default (`api.<eip-with-dashes>.sslip.io`, for example `api.49-148-35-181.sslip.io`) using free wildcard DNS from `sslip.io`; no domain or DNS record is required. You can instead set `api_hostname` and point an A record at the manager EIP.
+- AWS Cloud Controller Manager is required because kubelets run with `cloud-provider: external`; the CCM sets each Node's `providerID` so CAPI can match Nodes to Machines and untaints them.
+- `psql` exists on the manager only as the PostgreSQL **client** used by `init-rds.sh` to connect to RDS. No PostgreSQL server runs on the manager or any workload node; all databases live in RDS.
+
+### TLS and certificate renewal
+
+- The manager bootstrap installs a temporary 30-day self-signed certificate so HAProxy can start, then asks certbot for a Let's Encrypt certificate using the HTTP-01 webroot flow. On success it runs the deploy hook (`/etc/letsencrypt/renewal-hooks/deploy/haproxy-api-cert.sh`) explicitly, which concatenates `fullchain.pem` + `privkey.pem` into `/etc/haproxy/certs/api.pem`, validates HAProxy, and reloads it.
+- `certbot.timer` renews twice daily; the same directory hook runs after each renewal, so HAProxy picks up the new certificate and reloads.
+- The first Let's Encrypt issuance needs `API_HOSTNAME` resolving to the manager EIP and TCP 80 reachable from the internet. For the default `sslip.io` hostname both are automatic once the EIP is associated. If issuance fails, bootstrap logs a WARN and keeps the self-signed certificate; fix DNS/port 80 and re-run `sudo /usr/local/sbin/ecommerce-manager-bootstrap.sh`.
+- Verify the served chain with `openssl s_client ... | openssl x509 -noout -issuer -subject -enddate`; an issuer starting with `C = US, O = Let's Encrypt` means the real certificate is installed. `issuer=CN = api...` means the temporary self-signed fallback is still being served.
 
 ## 2. Cost and time
 
-Estimated on-demand cost in `ap-southeast-1` as of December 2026: **about USD 155-160 per month** for the full stack. Main items: manager t4g.medium (~$31), control-plane t4g.medium (~$31), three t4g.small workers (~$46), 110 GB gp3 EBS (~$11), RDS db.t4g.micro + 20 GB (~$21), five public IPv4 addresses (~$18), Secrets Manager (~$0.40), CloudFront (~$0 in the free tier). Prices exclude tax and credits; check the AWS Pricing Calculator.
+Estimated on-demand cost in `ap-southeast-1` as of December 2026: **about USD 128-130 per month** for the full stack. Main items: manager t4g.small (~$15.48), control-plane t4g.small (~$15.48), three t4g.small worker nodes (~$46.44), 110 GB gp3 EBS (~$10.56), RDS db.t4g.micro + 20 GB (~$21), five public IPv4 addresses (~$18.25), Secrets Manager (~$0.40), Let's Encrypt/certbot/sslip.io ($0), CloudWatch/data transfer (~$0-2). Prices exclude tax and credits; check the AWS Pricing Calculator.
 
-For a learning session, apply the stack, run the checks and demo, then tear it down the same day; a few hours costs a few dollars. Do not leave the four EC2 instances running overnight. Terraform can create an account-wide AWS Budget (default `$100`, alerts at 80% actual and 100% forecasted) when `budget_alert_email` is set. Treat it as an early warning, not a hard cap, since the full stack exceeds $100/month.
+**Free plan / `$200` credit:** all five EC2 instances default to `t4g.small`, which is Free Tier eligible. A new AWS Free plan account rejects non-Free-Tier instance types, so `t4g.medium` (the previous default) fails with `The specified instance type is not eligible for Free Tier`. Keep `t4g.small` unless the account is on a Paid plan; `t4g.medium` is an optional override. The RDS `db.t4g.micro` instance was created successfully on this plan. If your account is on the Free plan, check the AWS Billing console to see how the `$200` credit is being applied; RDS, EBS and public IPv4 charges may not be covered by Free Tier allowances, so do not leave the stack running.
 
-Expected timings: Terraform apply 15-25 minutes (RDS 8-15, CloudFront 3-10, manager boot 3-6); CAPI cluster 10-15 minutes; add-ons and RDS init 5-10 minutes; app deploy 3-5 minutes. Total around 45-60 minutes.
+For a learning session, apply the stack, run the checks and demo, then run `bash infra/aws/scripts/aws-down.sh` (or manual teardown) the same day. The `$100` AWS Budget (`budget_limit_usd = "100"`) is an **email alert only** at 80% actual and 100% forecasted; it does not cap spending or charge your card. Treat it as an early warning and rely on teardown to stop the meter.
+
+Expected timings: Terraform apply 10-20 minutes (RDS 8-15, manager 3-6); manager first boot 4-8 minutes (apt, K3s, Helm, AWS CLI, certbot); CAPI cluster 10-15 minutes; add-ons and RDS init 5-10 minutes; app deploy 3-5 minutes; Pages workflow 1-2 minutes. Total around 40-60 minutes.
 
 ## 3. Before you start
 
 ### 3.1 Local tools
 
-```powershell
-winget install --id Amazon.AWSCLI -e
-winget install --id Hashicorp.Terraform -e
-# reopen PowerShell, then:
+```bash
+# In Git Bash on Windows (or bash on Linux/macOS). AWS CLI v2 and Terraform >= 1.9:
 aws --version
-terraform version   # >= 1.9 required; validated with 1.17.3
+terraform version      # validated with 1.17.3; if not on PATH use .tools/terraform/terraform.exe
 git --version
 ssh -V
-gh --version        # optional, for Pages variable/workflow commands
+gh --version           # optional, for Pages variable/workflow commands
 ```
+
+Windows installs if needed: `winget install --id Amazon.AWSCLI -e` and `winget install --id Hashicorp.Terraform -e`, then reopen the terminal. The repo also has a portable Terraform binary at `.tools/terraform/terraform.exe` (gitignored); the scripts auto-detect it.
 
 ### 3.2 IAM access key (console bootstrap)
 
 Terraform needs credentials before it can create anything. Sign in to the AWS console for account `300053505080`. If you are root, create an IAM admin user (for example `ecommerce-terraform`) with `AdministratorAccess` and MFA; otherwise use your IAM admin user. Create an access key under **Security credentials -> Create access key -> Command Line Interface (CLI)**, then:
 
-```powershell
+```bash
 aws configure --profile ecommerce
 # access key, secret key, region ap-southeast-1, output json
-$env:AWS_PROFILE = "ecommerce"
-$env:AWS_REGION  = "ap-southeast-1"
+export AWS_PROFILE=ecommerce
+export AWS_REGION=ap-southeast-1
 aws sts get-caller-identity
 ```
 
-Never put access keys in `terraform.tfvars`, `.env`, or the repository. Keep the same `$env:AWS_PROFILE` and `$env:AWS_REGION` in every PowerShell window you use for Terraform. `AdministratorAccess` covers the demo. For production, scope the IAM policy down.
+Never put access keys in `terraform.tfvars`, `.env`, or the repository. Keep the same `AWS_PROFILE` and `AWS_REGION` in every shell you use for Terraform and the scripts. `AdministratorAccess` covers the demo; for production, scope the IAM policy down.
 
-### 3.3 EC2 key pair
+### 3.3 EC2 key pair and local SSH key
 
-Terraform reuses an existing key pair named `ec2-access-key-pair` by default (`create_key_pair = false`). Confirm it exists in `ap-southeast-1`:
+The manager is created with an EC2 key pair that matches your local private key so you can SSH in. Two supported setups:
 
-```powershell
-aws ec2 describe-key-pairs --query "KeyPairs[].KeyName" --output table
+**A. Import a local key (recommended, CLI-only, used in this deployment).** Generate a key pair if you do not have one (`ssh-keygen -t ed25519 -f ~/.ssh/ecommerce-aws -N ""`), then set in `terraform.tfvars`:
+
+```hcl
+ssh_key_name         = "ecommerce-aws"
+create_key_pair      = true
+ssh_public_key_path  = "~/.ssh/ecommerce-aws.pub"
+ssh_private_key_path = "~/.ssh/ecommerce-aws"
 ```
 
-Keep the private key on your machine, never in the repository. For this project it was moved to `~/.ssh`:
+Terraform creates the AWS key pair from the public key; the private key stays in `~/.ssh` and is never uploaded or committed. On Windows, restrict the private key ACL from PowerShell: `icacls "$env:USERPROFILE\.ssh\ecommerce-aws" /inheritance:r /grant:r "$env:USERNAME:F"`.
 
-```powershell
-Move-Item .\ec2-access-key-pair.pem "$env:USERPROFILE\.ssh\ec2-access-key-pair.pem"
-icacls "$env:USERPROFILE\.ssh\ec2-access-key-pair.pem" /inheritance:r /grant:r "$env:USERNAME:R"
-```
+**B. Reuse an existing key pair** (default `ec2-access-key-pair`): set `create_key_pair = false`, `ssh_key_name = "<existing name>"`, `ssh_private_key_path = "~/.ssh/<private key>"` and confirm with `aws ec2 describe-key-pairs --query 'KeyPairs[].KeyName' --output table`.
 
-If you do not have the key pair yet, either create it with `aws ec2 create-key-pair` or let Terraform import a local public key: set `create_key_pair = true` and `ssh_public_key_path = "~/.ssh/ecommerce-aws.pub"` in `terraform.tfvars` after running `ssh-keygen -t ed25519 -f "$env:USERPROFILE\.ssh\ecommerce-aws"`.
+**Passphrase note for the lifecycle scripts:** `aws-up.sh` and `aws-down.sh` run `ssh`/`scp` non-interactively using `MANAGER_SSH_COMMAND`. Either use an unencrypted key (`ssh-keygen -p -f ~/.ssh/ecommerce-aws -N ""` removes the passphrase from an existing key; same key pair, ACL restricted), or load the key into `ssh-agent` in the same shell (`eval "$(ssh-agent -s)"; ssh-add ~/.ssh/ecommerce-aws`). A manually prompted SSH login works with a passphrase, but the scripts need non-interactive access.
 
 ### 3.4 Clean up manual resources first
 
-If you created resources by hand while learning (for example an RDS instance named `database-1`, EC2 instances, or security groups), remove them so Terraform owns everything and you do not pay twice.
+If you created resources by hand while learning (an RDS instance named `database-1`, EC2 instances, security groups), remove them so Terraform owns everything and you do not pay twice. A console-created `database-1` in the default VPC (for example `172.31.19.109`) is not reachable from the new `10.30.0.0/16` VPC without VPC peering, so this runbook uses the Terraform-managed RDS instance instead. Delete the manual instance:
 
-A console-created `database-1` in the default VPC (for example `172.31.19.109`) is not reachable from the new `10.30.0.0/16` VPC without VPC peering, so this runbook uses the Terraform-managed RDS instance instead. Delete the manual instance:
-
-```powershell
-aws rds describe-db-instances `
-  --query "DBInstances[].{Id:DBInstanceIdentifier,Status:DBInstanceStatus,Engine:Engine,Class:DBInstanceClass,Public:PubliclyAccessible,Endpoint:Endpoint.Address}" `
+```bash
+aws rds describe-db-instances \
+  --query 'DBInstances[].{Id:DBInstanceIdentifier,Status:DBInstanceStatus,Engine:Engine,Class:DBInstanceClass,Public:PubliclyAccessible,Endpoint:Endpoint.Address}' \
   --output table
 
-aws rds delete-db-instance `
-  --db-instance-identifier database-1 `
-  --skip-final-snapshot `
+aws rds delete-db-instance \
+  --db-instance-identifier database-1 \
+  --skip-final-snapshot \
   --delete-automated-backups
 aws rds wait db-instance-deleted --db-instance-identifier database-1
 ```
 
 If deletion protection blocks it, run `aws rds modify-db-instance --db-instance-identifier database-1 --no-deletion-protection --apply-immediately` first, then delete. Also check for manual EC2 instances:
 
-```powershell
-aws ec2 describe-instances --filters Name=instance-state-name,Values=pending,running,stopped `
-  --query "Reservations[].Instances[].{Id:InstanceId,Type:InstanceType,State:State.Name,Name:Tags[?Key=='Name']|[0].Value}" `
+```bash
+aws ec2 describe-instances --filters Name=instance-state-name,Values=pending,running,stopping,stopped \
+  --query 'Reservations[].Instances[].{Id:InstanceId,Type:InstanceType,State:State.Name,Name:Tags[?Key==`Name`]|[0].Value}' \
   --output table
 ```
 
@@ -144,107 +157,125 @@ The optional `create_rds = false` + `existing_rds_*` variables exist for advance
 
 Collect these before the apply:
 
-- Your current public IP in CIDR form (`admin_cidr`). Find it with `curl.exe -s https://checkip.amazonaws.com`; append `/32`.
-- The EC2 key pair name (`ssh_key_name`; default `ec2-access-key-pair`).
-- A budget alert email (`budget_alert_email`; optional, empty skips the Budget).
-- Optionally a different `budget_limit_usd` (default `100`).
-- Optional instance sizing overrides (`manager_instance_type`, `rds_instance_class`). The CAPI worker and control-plane sizes live in `infra/aws/capi/templates/cluster.yaml.tpl`.
-- Optional `availability_zones` override. By default Terraform selects the region's standard AZs (opt-in-not-required), which excludes Local Zones such as `ap-southeast-1-mnl-1a` because RDS and CAPA AMIs are not guaranteed there. If you want specific AZs, set `availability_zones = ["ap-southeast-1a", "ap-southeast-1b"]`.
-
+- Your current public IP in CIDR form (`admin_cidr`). Find it with `curl -s https://checkip.amazonaws.com`; append `/32`.
+- The EC2 key pair settings from 3.3 (`ssh_key_name`, `create_key_pair`, `ssh_public_key_path`, `ssh_private_key_path`).
+- A contact email (`budget_alert_email`). It is used for AWS Budget alerts and also as the Let's Encrypt contact email (`acme_email`) when `acme_email` is empty. At least one of the two must be set.
+- Optional `budget_limit_usd` (default `100`; `"0"` skips budget creation while keeping `budget_alert_email` for Let's Encrypt).
+- Optional `api_hostname` (default empty -> `api.<EIP-with-dashes>.sslip.io`). Set a lowercase FQDN only if you create an A record pointing it at the manager EIP before bootstrap.
+- Optional instance sizing overrides (`manager_instance_type`, `rds_instance_class`); `t4g.small` is the Free-Tier-eligible default. The CAPI control-plane and worker types default to `t4g.small` in `infra/aws/capi/render-cluster.sh` (`CONTROL_PLANE_MACHINE_TYPE`/`WORKER_MACHINE_TYPE`).
+- Optional `availability_zones` override. By default Terraform selects the region's standard AZs (opt-in-not-required), which excludes Local Zones such as `ap-southeast-1-mnl-1a` because RDS and CAPA AMIs are not guaranteed there. Set `availability_zones = ["ap-southeast-1a", "ap-southeast-1b"]` if you want explicit AZs.
 ## 4. Phase 1: Terraform baseline (run on your laptop)
 
-Run from the repository root. If you cloned fresh, `git pull` first.
+Run from the repository root. If you cloned fresh, `git pull` first. Check that `terraform.tfvars` gives a real `admin_cidr` (your current public IP) and a reachable email.
 
-```powershell
-$env:AWS_PROFILE = "ecommerce"
-$env:AWS_REGION  = "ap-southeast-1"
-Set-Location infra\aws\terraform
-Copy-Item terraform.tfvars.example terraform.tfvars
-notepad terraform.tfvars
+```bash
+cd ~/Desktop/Dev/ecommerce-aws-gcp-azure/infra/aws/terraform
+export AWS_PROFILE=ecommerce
+export AWS_REGION=ap-southeast-1
+
+Copy-Item terraform.tfvars.example terraform.tfvars   # or create it; see below
 ```
 
-Set at least `admin_cidr`, `ssh_key_name`, `ssh_private_key_path`, and `budget_alert_email`. Example:
+On Windows Git Bash use `cp terraform.tfvars.example terraform.tfvars` and edit with `notepad terraform.tfvars` or `nano terraform.tfvars`. Example for this deployment (replace the IP and email):
 
 ```hcl
 aws_region           = "ap-southeast-1"
 admin_cidr           = "203.0.113.10/32"
-ssh_key_name         = "ec2-access-key-pair"
-create_key_pair      = false
-ssh_private_key_path = "~/.ssh/ec2-access-key-pair.pem"
+manager_instance_type = "t4g.small"
+ssh_key_name         = "ecommerce-aws"
+create_key_pair      = true
+ssh_public_key_path  = "~/.ssh/ecommerce-aws.pub"
+ssh_private_key_path = "~/.ssh/ecommerce-aws"
 enable_budget        = true
 budget_alert_email   = "you@example.com"
 budget_limit_usd     = "100"
 ```
 
-Initialize, validate, review the plan, and apply:
+Notes:
 
-```powershell
+- `manager_instance_type = "t4g.small"` is already the default; the line documents the Free plan choice. On a Paid plan you can set `t4g.medium` for 4 GB RAM (the bootstrap still creates the swapfile).
+- To skip the AWS Budget, set `budget_limit_usd = "0"` or `enable_budget = false`; `budget_alert_email` or `acme_email` must still be set for Let's Encrypt.
+- To use a custom domain, add `api_hostname = "api.yourdomain.com"` and create the A record pointing it at the manager EIP (you can create the record right after the EIP exists, or before if you already know the IP).
+
+Then initialize, validate, review the plan, and apply:
+
+```bash
 terraform init
 terraform fmt -check -recursive
 terraform validate
 terraform test                 # optional mocked contract tests, no AWS calls
-terraform plan -out tfplan
+terraform plan -out=tfplan
 terraform apply tfplan
 ```
 
-What Terraform creates:
+What Terraform creates (42 resources with the budget):
 
 - VPC, internet gateway, two public subnets, two private DB subnets, route tables.
-- Three security groups: manager, workload nodes, RDS.
-- Manager EC2 (Ubuntu 24.04 arm64), Elastic IP, key pair reference, IAM role/instance profile with `AdministratorAccess` + SSM (demo-only), and cloud-init that installs K3s, Helm, AWS CLI, HAProxy, psql, and the HAProxy sync timer.
-- RDS PostgreSQL 17.12 (`ecommerce-workload-pg`) in private subnets, with the master password managed by RDS in Secrets Manager.
-- CloudFront distribution for the API on a default `*.cloudfront.net` HTTPS domain.
-- Optional AWS Budget.
+- Three security groups: manager, workload nodes, RDS. The manager SG allows public TCP 80 (ACME + redirect) and 443 (HTTPS API), SSH 22 and 6443 from `admin_cidr`, and all traffic from the VPC.
+- Elastic IP, then manager EC2 (`t4g.small`, Ubuntu 24.04 arm64), IAM role/instance profile with `AdministratorAccess` + SSM (demo-only), and cloud-init that installs K3s, HAProxy, certbot, the ACME webroot helper, Helm, AWS CLI, the psql client, and the HAProxy sync timer; it requests the Let's Encrypt certificate for `API_HOSTNAME`.
+- RDS PostgreSQL 17.12 (`ecommerce-workload-pg`, `db.t4g.micro`) in private subnets, with the master password managed by RDS in Secrets Manager.
+- Optional AWS Budget (default `$100`, alerts at 80% actual and 100% forecasted).
 
-If the plan fails on the key pair, re-check step 3.3. If AMI lookup fails, set `manager_ami_id` to the current Canonical Ubuntu 24.04 arm64 gp3 AMI for `ap-southeast-1`. If RDS engine version fails, set `rds_engine_version = "17"`.
+No CloudFront distribution, cache policy, origin request policy, or ACM certificate is created. No AWS load balancer is created.
 
-The apply takes 15-25 minutes. When it finishes, inspect outputs:
+The apply takes 10-20 minutes. If it fails midway, fix the cause and re-run `terraform plan`/`terraform apply`; resources are idempotent. Two failures seen on AWS Free plan accounts and already handled in the current code: `t4g.medium` rejected as not Free Tier eligible (defaults are now `t4g.small`), and EC2 rejecting security group rule descriptions containing apostrophes or angle brackets (sanitized).
 
-```powershell
-terraform output
-Get-Content ..\generated\aws-outputs.env
-$managerIp = terraform output -raw manager_public_ip
-$apiUrl    = terraform output -raw cloudfront_api_url
-$managerIp
-$apiUrl
-```
-
-`terraform output` is safe to read locally; `aws-outputs.env` is gitignored and contains no passwords, only the RDS secret ARN. The RDS master password stays in Secrets Manager.
-
-At this point `curl.exe "$apiUrl/healthz"` returns a CloudFront 502/503 because the workload cluster and NGF do not exist yet. That is expected; CloudFront error caching is disabled.
-
-### Optional: check the manager
-
-Wait 3-6 minutes after apply for cloud-init to finish, then SSH in:
-
-```powershell
-$managerIp = terraform output -raw manager_public_ip
-ssh -i "$env:USERPROFILE\.ssh\ec2-access-key-pair.pem" ubuntu@$managerIp
-```
-
-On the manager, verify the bootstrap:
+When it finishes, inspect the outputs:
 
 ```bash
-kubectl get nodes -o wide
-systemctl status k3s --no-pager
-systemctl status haproxy-sync.timer --no-pager
-aws sts get-caller-identity --region ap-southeast-1
-helm version --short; psql --version; haproxy -v | head -1
-sudo tail -50 /var/log/ecommerce-bootstrap.log
+terraform output
+Get-Content ../generated/aws-outputs.env
+$managerIp = terraform output -raw manager_public_ip
+$apiUrl    = terraform output -raw api_base_url
+$apiHost   = terraform output -raw api_hostname
+$managerIp; $apiUrl; $apiHost
 ```
 
-The manager K3s node should be `Ready` and plain `kubectl` should work as `ubuntu`. If bootstrap failed, inspect `/var/log/ecommerce-bootstrap.log` and `/var/log/cloud-init-output.log`, then run `sudo /usr/local/sbin/ecommerce-manager-bootstrap.sh` again (idempotent).
+`aws-outputs.env` is gitignored and contains no passwords, only the RDS secret ARN and endpoints.
+
+### Verify the manager and self-hosted TLS
+
+Wait 4-8 minutes after apply for cloud-init to finish (RDS/manager creation returns before bootstrap ends), then SSH in:
+
+```bash
+ssh -i ~/.ssh/ecommerce-aws ubuntu@$managerIp
+```
+
+On the manager:
+
+```bash
+cloud-init status --wait
+sudo tail -30 /var/log/ecommerce-bootstrap.log
+kubectl get nodes -o wide
+systemctl is-active k3s haproxy haproxy-sync.timer certbot.timer acme-webroot.service
+sudo openssl x509 -in /etc/haproxy/certs/api.pem -noout -issuer -subject -enddate
+curl -sS -o /dev/null -w 'https=%{http_code} verify=%{ssl_verify_result}\n' https://$apiHost/healthz
+curl -sSI http://$apiHost/healthz | head -3
+```
+
+Expected before the workload cluster exists: K3s node `Ready`; HAProxy, timers and ACME helper `active`; the certificate issuer is `Let's Encrypt` (not `CN = api...`); `https://$apiHost/healthz` returns 503/502 with `verify=0`; HTTP returns 301 to HTTPS. The bootstrap log should end with `bootstrap complete`; it runs certbot synchronously and explicitly runs the deploy hook after issuance.
+
+If the log shows `TLS bundle : issuer=CN = api...` or the public check fails TLS verification, the self-signed fallback is still installed. Run the deploy hook and verify:
+
+```bash
+sudo RENEWED_LINEAGE=/etc/letsencrypt/live/$apiHost /etc/letsencrypt/renewal-hooks/deploy/haproxy-api-cert.sh
+sudo systemctl reload haproxy
+sudo openssl x509 -in /etc/haproxy/certs/api.pem -noout -issuer -enddate
+```
+
+Then re-run `sudo /usr/local/sbin/ecommerce-manager-bootstrap.sh` (idempotent) or check `/var/log/letsencrypt/letsencrypt.log` for DNS/ACME errors. The current bootstrap code invokes the deploy hook automatically after initial issuance; the manual command is the recovery path.
+
 ## 5. Phase 2: CAPI/CAPA workload cluster (run on the manager)
 
-Clone the repository on the manager and copy the Terraform outputs file there. Run these from your laptop first:
+Clone the repository on the manager and copy the Terraform outputs file there. From your laptop:
 
-```powershell
+```bash
 $managerIp = terraform output -raw manager_public_ip
-$sshKey = "$env:USERPROFILE\.ssh\ec2-access-key-pair.pem"
-ssh -i $sshKey ubuntu@$managerIp "git clone https://github.com/DavidK4leido5/ecommerce-aws-gcp-azure.git ~/ecommerce-aws-gcp-azure"
-ssh -i $sshKey ubuntu@$managerIp "mkdir -p ~/ecommerce-aws-gcp-azure/infra/aws/generated"
-scp -i $sshKey .\generated\aws-outputs.env ubuntu@${managerIp}:~/ecommerce-aws-gcp-azure/infra/aws/generated/aws-outputs.env
-ssh -i $sshKey ubuntu@$managerIp
+ssh -i ~/.ssh/ecommerce-aws ubuntu@$managerIp 'git clone https://github.com/DavidK4leido5/ecommerce-aws-gcp-azure.git ~/ecommerce-aws-gcp-azure || (cd ~/ecommerce-aws-gcp-azure && git pull --ff-only)'
+ssh -i ~/.ssh/ecommerce-aws ubuntu@$managerIp 'mkdir -p ~/ecommerce-aws-gcp-azure/infra/aws/generated'
+scp -i ~/.ssh/ecommerce-aws ./generated/aws-outputs.env ubuntu@$managerIp:~/ecommerce-aws-gcp-azure/infra/aws/generated/aws-outputs.env
+ssh -i ~/.ssh/ecommerce-aws ubuntu@$managerIp 'chmod 600 ~/ecommerce-aws-gcp-azure/infra/aws/generated/aws-outputs.env'
+ssh -i ~/.ssh/ecommerce-aws ubuntu@$managerIp
 ```
 
 On the manager, run the steps in order. Checkpoints follow; full details are in [infra/aws/capi/README.md](../infra/aws/capi/README.md).
@@ -252,11 +283,11 @@ On the manager, run the steps in order. Checkpoints follow; full details are in 
 ```bash
 cd ~/ecommerce-aws-gcp-azure
 
-# Step 0: read-only preflight (outputs, tools, K3s version, AMI, RDS TCP)
+# Step 0: read-only preflight (outputs, tools, K3s version, DNS/TLS/ACME, VPC/SG, AMI, RDS TCP)
 bash infra/aws/capi/preflight.sh
 
-# Step 1: install clusterctl v1.15.0 + clusterawsadm v2.13.1, bootstrap IAM roles,
-#         initialize CAPI/CAPA on manager K3s
+# Step 1: install pinned clusterctl v1.15.0 + clusterawsadm v2.13.1, bootstrap IAM roles via
+#         CloudFormation, initialize CAPI/CAPA on manager K3s, create namespace capi
 bash infra/aws/scripts/install-capi-tools.sh
 
 # Step 2: render + apply the CAPI/CAPA cluster, wait for the control plane, get kubeconfig
@@ -269,18 +300,18 @@ bash infra/aws/scripts/install-addons.sh
 # Step 4: create RDS databases/users + Kubernetes DB secrets
 bash infra/aws/scripts/init-rds.sh
 
-# Step 5: deploy the ecommerce workloads (after GHCR packages are public, see section 6)
+# Step 5: deploy the ecommerce workloads (after GHCR packages are public or GHCR_TOKEN is set, see section 6)
 bash infra/aws/scripts/deploy-app.sh
 ```
 
 ### Checkpoints
 
-- **preflight:** tools present; K3s `v1.34-v1.37`; manager `/etc/hosts` mapping; HAProxy timer; RDS TCP 5432; a CAPA Ubuntu 24.04 arm64 AMI exists for Kubernetes `v1.35.7`. If the AMI is missing, the script prints alternatives; re-render with `KUBERNETES_VERSION=v1.35.x bash infra/aws/capi/render-cluster.sh`.
-- **Step 1:** `clusterawsadm` creates CloudFormation stack `cluster-api-provider-aws-sigs-k8s-io` (a few minutes); `clusterctl init` installs cert-manager, CAPI, kubeadm providers, and CAPA; four controller Deployments become Ready. If GitHub rate-limits clusterctl, export `GITHUB_TOKEN` and rerun.
-- **Step 2:** CAPA creates 1 control-plane and 3 worker EC2 instances (public IPs, workload security group). `apply-cluster.sh` waits for the kubeconfig secret and writes `infra/aws/generated/ecommerce-workload.kubeconfig`. Expect Nodes `NotReady` until Calico in step 3.
+- **preflight:** tools present; K3s `v1.34-v1.37`; `API_BASE_URL`/`API_HOSTNAME` consistent; DNS resolves to the manager EIP; HAProxy `:443` serves a trusted Let's Encrypt certificate (any HTTP code, 502/503 expected before the workload cluster); `:80` redirects to HTTPS; ACME probe returns 404; RDS TCP reachable; a CAPA Ubuntu 24.04 AMI exists for Kubernetes `v1.35.7` (currently `capa-ami-ubuntu-24.04-v1.35.7-...`).
+- **Step 1:** `clusterctl` and `clusterawsadm` install (version comparison strips a leading `v` because clusterawsadm prints `2.13.1` while clusterctl prints `v1.15.0`); `clusterawsadm` creates CloudFormation stack `cluster-api-provider-aws-sigs-k8s-io` (a few minutes); `clusterctl init` installs cert-manager, CAPI, kubeadm providers, and CAPA; four controller Deployments become Ready. If GitHub rate-limits downloads, set `GITHUB_TOKEN` and re-run.
+- **Step 2:** CAPA creates 1 control-plane and 3 worker EC2 instances (all `t4g.small`, public IPs, workload security group). `apply-cluster.sh` waits for the kubeconfig secret and writes `infra/aws/generated/ecommerce-workload.kubeconfig`. Expect Nodes `NotReady` until Calico in step 3.
 - **Step 3:** Calico becomes Ready; AWS CCM (applied by ClusterResourceSet) sets providerIDs and removes the uninitialized taint; all Nodes become `Ready`; NGF and metrics-server are installed; `kubectl top nodes` works.
-- **Step 4:** `init-rds.sh` creates `gateway_db`, `inventory_db`, `payments_db`, users `gateway_app`, `inventory_app`, `payments_app`, stores generated app passwords in `infra/aws/generated/rds-app-credentials.env` (chmod 600), and creates Secrets in namespace `ecommerce`. Verify with `psql` or the script output; never commit the credentials file.
-- **Step 5:** migration Jobs complete, Deployments roll out, HPAs and Gateway/NGF data plane appear, and `http://127.0.0.1/healthz` on the manager returns gateway health through HAProxy -> NodePort. CloudFront `/healthz` should also return 200.
+- **Step 4:** `init-rds.sh` connects to RDS with the `psql` client and the Secrets Manager master credentials, creates `gateway_db`, `inventory_db`, `payments_db`, users `gateway_app`, `inventory_app`, `payments_app`, stores generated app passwords in `infra/aws/generated/rds-app-credentials.env` (chmod 600), and creates Secrets in namespace `ecommerce`. Never commit that file.
+- **Step 5:** migration Jobs complete, Deployments roll out, HPAs and Gateway/NGF data plane appear, and the direct API answers on `https://$apiHost/healthz` (200).
 
 ### Optional: Cluster Autoscaler
 
@@ -295,7 +326,7 @@ This is optional and not live-tested; with small pods and three t4g.small worker
 
 ## 6. Phase 3: make GHCR images pullable
 
-The `images.yml` workflow builds and pushes `ghcr.io/davidk4leido5/ecommerce-{gateway,inventory,payments}:latest`. GHCR packages default to private, so choose one:
+The `images.yml` workflow already builds and pushes `ghcr.io/davidk4leido5/ecommerce-{gateway,inventory,payments}:latest`. GHCR packages default to private, so choose one:
 
 **Option A (recommended): make the three packages public.** In GitHub, open your profile -> Packages -> each package -> Package settings -> Danger Zone -> Change visibility -> Public:
 
@@ -303,7 +334,13 @@ The `images.yml` workflow builds and pushes `ghcr.io/davidk4leido5/ecommerce-{ga
 - `https://github.com/users/DavidK4leido5/packages/container/ecommerce-inventory/settings`
 - `https://github.com/users/DavidK4leido5/packages/container/ecommerce-payments/settings`
 
-**Option B: use a pull token.** Create a PAT with `read:packages` (and repository access), then on the manager before step 5:
+Confirm anonymous pulls are allowed (expect 200 after making them public):
+
+```bash
+for pkg in gateway inventory payments; do curl -s -o /dev/null -w "ecommerce-$pkg %{http_code}\n" https://ghcr.io/v2/davidk4leido5/ecommerce-$pkg/tags/list; done
+```
+
+**Option B: use a pull token.** Create a classic or fine-grained PAT with `read:packages` (and repository access to this repo), then on the manager before step 5:
 
 ```bash
 export GHCR_TOKEN='<pat>'
@@ -311,44 +348,55 @@ export GHCR_USERNAME='DavidK4leido5'
 bash infra/aws/scripts/deploy-app.sh
 ```
 
-`deploy-app.sh` creates `ecommerce/ghcr-pull` and attaches it to the `default` ServiceAccount, so migration Jobs and Deployments can pull.
+`deploy-app.sh` creates `ecommerce/ghcr-pull` and attaches it to the `default` ServiceAccount, so migration Jobs and Deployments can pull. Do not put the token in `aws-outputs.env` or the repository.
 
-## 7. Phase 4: wire GitHub Pages to the AWS API
+## 7. Phase 4: wire GitHub Pages to the self-hosted API
 
-The Pages workflow is already deployed and Pages is enabled. Set repository variable `API_BASE_URL` to the Terraform CloudFront output, then run the workflow. From your laptop, in the repository root:
+GitHub Pages is already deployed and enabled. Set the repository variable `API_BASE_URL` to the Terraform `api_base_url` output (`https://api.<eip>.sslip.io` or your custom hostname), then run the workflow. From your laptop, in the repository root:
 
-```powershell
-Set-Location infra\aws\terraform
-$apiUrl = terraform output -raw cloudfront_api_url
-Set-Location ..\..\..
+```bash
+cd infra/aws/terraform
+$apiUrl = terraform output -raw api_base_url
+cd ../../..
 gh variable set API_BASE_URL --repo DavidK4leido5/ecommerce-aws-gcp-azure --body $apiUrl
 gh workflow run frontend-pages.yml --repo DavidK4leido5/ecommerce-aws-gcp-azure
 gh run watch --repo DavidK4leido5/ecommerce-aws-gcp-azure
 ```
 
-You can also set it in GitHub UI: Settings -> Secrets and variables -> Actions -> Variables -> `API_BASE_URL`. Then open `https://davidk4leido5.github.io/ecommerce-aws-gcp-azure/`. The workflow writes `config.js` with `apiBaseUrl = API_BASE_URL`; the gateway allows `https://davidk4leido5.github.io` via `CORS_ORIGINS`.
+On Windows Git Bash omit the PowerShell `$apiUrl` line and use `API_BASE_URL=$(cd infra/aws/terraform && terraform output -raw api_base_url)` instead. You can also set the variable in GitHub UI: Settings -> Secrets and variables -> Actions -> Variables -> `API_BASE_URL`. Then open `https://davidk4leido5.github.io/ecommerce-aws-gcp-azure/`. The workflow writes `config.js` with `apiBaseUrl = API_BASE_URL`; the gateway allows `https://davidk4leido5.github.io` via `CORS_ORIGINS`.
 
+If the Elastic IP changes (for example after a full teardown/recreate), the default `api.<eip>.sslip.io` hostname changes too: update `API_BASE_URL` and re-run `frontend-pages.yml`. With a custom `api_hostname`, update the A record instead and re-run bootstrap if the certificate must be reissued.
 ## 8. End-to-end verification checklist
 
-Run these from your laptop after step 5 and the Pages workflow:
+Run these from your laptop after step 5 and the Pages workflow. In Git Bash:
 
-```powershell
-$apiUrl = terraform -chdir=infra/aws/terraform output -raw cloudfront_api_url
+```bash
+cd infra/aws/terraform
+API=$(terraform output -raw api_base_url)
+HOST=$(terraform output -raw api_hostname)
+cd ../../..
 
-# 1. API health through CloudFront
-curl.exe -i "$apiUrl/healthz"
+# 1. API health over trusted HTTPS (must verify without -k)
+curl -sS -i "$API/healthz"
 # expect 200 {"status":"ok","service":"gateway"}
 
 # 2. Product catalog
-curl.exe -s "$apiUrl/api/products"
+curl -sS "$API/api/products"
 # expect 10 products with available/reserved stock
 
 # 3. CORS preflight from the GitHub Pages origin
-curl.exe -i -X OPTIONS "$apiUrl/api/checkout" `
-  -H "Origin: https://davidk4leido5.github.io" `
-  -H "Access-Control-Request-Method: POST" `
-  -H "Access-Control-Request-Headers: content-type"
+curl -sS -i -X OPTIONS "$API/api/checkout" \
+  -H 'Origin: https://davidk4leido5.github.io' \
+  -H 'Access-Control-Request-Method: POST' \
+  -H 'Access-Control-Request-Headers: content-type'
 # expect 204 with access-control-allow-origin: https://davidk4leido5.github.io
+
+# 4. Plain HTTP redirects to HTTPS
+curl -sS -o /dev/null -w 'http_status=%{http_code} redirect=%{redirect_url}\n' "http://$HOST/healthz"
+# expect 301 -> https://$HOST/healthz
+
+# 5. Served certificate (issuer must be Let's Encrypt, not CN=api...)
+echo | openssl s_client -connect "$HOST:443" -servername "$HOST" 2>/dev/null | openssl x509 -noout -issuer -subject -enddate
 ```
 
 On the manager, verify the cluster and app:
@@ -356,7 +404,7 @@ On the manager, verify the cluster and app:
 ```bash
 export KUBECONFIG=~/ecommerce-aws-gcp-azure/infra/aws/generated/ecommerce-workload.kubeconfig
 kubectl get nodes -o wide
-kubectl get nodes -o custom-columns='NAME:.metadata.name,PROVIDER_ID:.spec.providerID'
+kubectl get nodes -o custom-columns='NAME:.metadata.name,PROVIDER_ID:.spec.providerId'
 kubectl -n kube-system get pods -l k8s-app=aws-cloud-controller-manager
 kubectl -n kube-system get pods -l k8s-app=calico-node
 kubectl -n nginx-gateway get pods
@@ -368,36 +416,95 @@ sudo systemctl start haproxy-sync.service && sudo cat /etc/haproxy/haproxy.cfg |
 
 Browser verification on `https://davidk4leido5.github.io/ecommerce-aws-gcp-azure/`:
 
-1. Ten products load from CloudFront (no product-load error).
+1. Ten products load from the self-hosted API (no product-load error).
 2. Add two items to the cart, enter an email, and check out; the receipt shows a paid order and a `mock_<order-id>` payment reference.
 3. Stock badges update and the cart clears.
-4. Optional: open DevTools -> Network and confirm API requests go to `*.cloudfront.net`, not the Pages host.
+4. Optional: open DevTools -> Network and confirm API requests go to `https://api.<eip>.sslip.io`, not the Pages host, with a valid certificate and no CORS errors.
 
-Optional HPA test from your laptop (consumes no stock with `-CheckoutRate 0`):
+Optional HPA load test from your laptop (consumes no stock with `-CheckoutRate 0`):
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File infra\load\run.ps1 -BaseUrl $apiUrl -CheckoutRate 0
+```bash
+cd infra/aws/terraform
+API=$(terraform output -raw api_base_url)
+cd ../../..
+powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -BaseUrl "$API" -CheckoutRate 0
 ```
 
 Watch `kubectl -n ecommerce get hpa,pods` on the manager; expect gateway 1 -> 2 and inventory up to 3, then a return to 1/1.
-## 9. Teardown and cost control
 
-Stop paying for compute when you are done. Order matters because CAPI-created EC2 instances are outside Terraform state.
+## 9. One-command lifecycle: `aws-down.sh` and `aws-up.sh`
+
+Two scripts wrap the full lifecycle so you can stop all AWS charges with one command and recreate the stack later. Run them from the repo root in Git Bash (or bash on Linux/macOS) with `AWS_PROFILE` and `AWS_REGION` set. Both read only `infra/aws/terraform/terraform.tfvars` and `infra/aws/generated/aws-outputs.env`; they never read `.env` or `*.pem` files.
+
+```bash
+cd ~/Desktop/Dev/ecommerce-aws-gcp-azure
+export AWS_PROFILE=ecommerce
+export AWS_REGION=ap-southeast-1
+
+# Turn everything OFF: deletes the CAPI workload cluster and its 4 EC2 nodes, the CAPA
+# CloudFormation stack, then terraform destroy (manager, RDS, EIP, VPC, SGs, IAM, budget).
+bash infra/aws/scripts/aws-down.sh          # prompts: type yes
+bash infra/aws/scripts/aws-down.sh --yes    # non-interactive
+
+# Bring everything back UP and redeploy (~45-60 minutes):
+bash infra/aws/scripts/aws-up.sh            # prompts: type yes
+bash infra/aws/scripts/aws-up.sh --yes      # non-interactive
+```
+
+What `aws-down.sh` does, in order:
+
+1. Checks `aws`, `ssh`, Terraform state and outputs; prints the AWS identity. Prompts unless `--yes`.
+2. SSHes to the manager and deletes the CAPI `Cluster ecommerce-workload` in namespace `capi`, waiting until CAPI Machines/AWSMachines and the four workload EC2 instances are gone. If the manager is unreachable or CAPI deletion stalls, it falls back to terminating only EC2 instances tagged `sigs.k8s.io/cluster-api-provider-aws/cluster/ecommerce-workload=owned`; the manager is never touched.
+3. Deletes the CAPA bootstrap CloudFormation stack `cluster-api-provider-aws-sigs-k8s-io` (skip with `--keep-capa-iam`).
+4. Runs `terraform destroy -auto-approve`: manager EC2, EIP, RDS (skip final snapshot, deletion protection off), security groups, IAM role/profile, VPC, key pair import, and the Budget. CloudFront is not part of the stack.
+5. Verifies no EC2 instances, EBS volumes, EIPs, RDS instance, VPC, or CAPA CloudFormation stack remain.
+6. Cleans stale local files under `infra/aws/generated/` (outputs env, kubeconfig, RDS app credentials, rendered manifests, caches, `aws-up.state`) and `tfplan`; keeps Terraform state, `.terraform/`, and logs.
+
+`aws-down.sh` is idempotent: re-run it if a step failed or timed out. RDS data is **not** preserved across teardown (fresh seeded catalog on the next up). Your GitHub Pages site and GHCR images remain; `API_BASE_URL` is left pointing at the old hostname until the next `aws-up.sh`.
+
+What `aws-up.sh` does, in order (each step is recorded in `infra/aws/generated/aws-up.state`, with logs under `infra/aws/generated/logs/`):
+
+1. `terraform`: `terraform init` + `terraform apply -auto-approve` (refuses to start if `budget_alert_email` is missing or `enable_budget = false` unless `--allow-no-budget`; warns if the budget limit is below the ~$128-130/month estimate).
+2. `wait-manager`: waits for SSH, cloud-init, bootstrap completion, K3s Ready, HAProxy + trusted Let's Encrypt TLS on `127.0.0.1:443`, and `API_HOSTNAME` DNS resolving to the manager EIP.
+3. `sync-repo`: clones or fast-forwards the repo on the manager at `~/ecommerce-aws-gcp-azure`, copies `aws-outputs.env`, and stages `GHCR_TOKEN` over SSH stdin only if you exported it (removed after deploy, never logged).
+4. `preflight`, `install-capi-tools`, `render-cluster`, `apply-cluster`, `install-addons`, `init-rds`, `deploy-app`: the same steps as sections 5-6.
+5. `pages`: sets the GitHub repository variable `API_BASE_URL` to the new `terraform output -raw api_base_url` and triggers `frontend-pages.yml` on `main` (skip with `--skip-pages`).
+
+Useful options:
+
+- `bash infra/aws/scripts/aws-up.sh --resume --yes`: continue after a failure from the step after the last completed one. The script prints this exact command with the failed step and log path.
+- `bash infra/aws/scripts/aws-up.sh --from deploy-app --yes`: re-run one step (for example `pages` after changing only the API URL, or `deploy-app` after rebuilding images).
+- `--skip-pages`: skip the GitHub variable/workflow step (for example if `gh` is not logged in). Set `API_BASE_URL` manually later.
+- `--with-cluster-autoscaler`: pass the optional Cluster Autoscaler flag to `install-addons`.
+- `--allow-no-budget`: allow starting without an email/budget guard (not recommended; Let's Encrypt still needs a contact email).
+- Private GHCR packages: `export GHCR_TOKEN='<PAT with read:packages>'` (and optionally `GHCR_USERNAME`) before `aws-up.sh`.
+
+Caveats:
+
+- Because the default API hostname derives from the Elastic IP, a full teardown/recreate can assign a different EIP and therefore a different `api.<eip>.sslip.io` hostname. `aws-up.sh` updates `API_BASE_URL` and reruns Pages automatically. Use a custom `api_hostname` if you need a stable URL.
+- `aws-down.sh` destroys RDS without a final snapshot, so application data resets on each up/down cycle.
+- The lifecycle scripts are statically checked and mock-tested but have not been exercised against a live AWS account end to end; if a real-world AWS detail differs (timing, tag filters, SSH path handling), the scripts stop with a diagnostic and the exact resume command.
+- A GitHub repository that is private needs the manager to have access to clone; either make the repository public, clone it once on the manager manually, or set `REPO_URL` to a clone URL the manager can read.
+
+## 10. Teardown and cost control
+
+The recommended way to stop all AWS charges is `bash infra/aws/scripts/aws-down.sh` (section 9). It handles the order that matters: the CAPI-created EC2 instances are outside Terraform state, so delete the workload cluster first, then the CAPA CloudFormation stack, then `terraform destroy`.
+
+If you prefer to tear down by hand:
 
 1. **Delete the workload cluster from the manager:**
 
 ```bash
 kubectl delete cluster ecommerce-workload -n capi
-# wait until all Machines, AWSMachines and instances are gone:
 kubectl -n capi get cluster,machines,awsmachines
 ```
 
-CAPI/CAPA terminates the EC2 instances and their EBS volumes and deletes CAPA-created resources. Confirm no workload instances remain in the VPC.
+Wait until all Machines, AWSMachines and workload instances are gone. CAPI/CAPA terminates the EC2 instances and their EBS volumes.
 
-2. **Optionally delete the CAPA bootstrap CloudFormation stack** (from the manager or your laptop):
+2. **Delete the CAPA bootstrap CloudFormation stack** (from the manager or laptop):
 
 ```bash
-# on the manager, before destroying it:
+# on the manager, before destroying Terraform:
 clusterawsadm bootstrap iam delete-cloudformation-stack --region ap-southeast-1
 # or from the laptop:
 aws cloudformation delete-stack --region ap-southeast-1 --stack-name cluster-api-provider-aws-sigs-k8s-io
@@ -406,63 +513,71 @@ aws cloudformation wait stack-delete-complete --region ap-southeast-1 --stack-na
 
 3. **Destroy the Terraform baseline from your laptop:**
 
-```powershell
-$env:AWS_PROFILE = "ecommerce"
-$env:AWS_REGION  = "ap-southeast-1"
-Set-Location infra\aws\terraform
+```bash
+cd ~/Desktop/Dev/ecommerce-aws-gcp-azure/infra/aws/terraform
 terraform destroy
 ```
 
-This deletes manager EC2, EIP, RDS (skip final snapshot, deletion protection off), CloudFront, security groups, IAM role, VPC, and the Budget. CloudFront and RDS deletion can take several minutes. Wait until it completes.
+This deletes manager EC2, EIP, RDS (skip final snapshot, deletion protection off), security groups, IAM role/profile, VPC, and the Budget. RDS and VPC deletion can take several minutes.
 
 4. **Verify there are no leftovers:**
 
-```powershell
-aws ec2 describe-instances --filters Name=instance-state-name,Values=pending,running,stopped --query "Reservations[].Instances[].InstanceId" --output table
-aws ec2 describe-addresses --query "Addresses[].{IP:PublicIp,AllocationId:AllocationId}" --output table
-aws rds describe-db-instances --query "DBInstances[].DBInstanceIdentifier" --output table
-aws cloudfront list-distributions --query "DistributionList.Items[].{Id:Id,Domain:DomainName,Status:Status}" --output table
-aws budgets describe-budgets --account-id 300053505080 --query "Budgets[].BudgetName" --output table
+```bash
+aws ec2 describe-instances --filters Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output table
+aws ec2 describe-addresses --query 'Addresses[].{IP:PublicIp,AllocationId:AllocationId}' --output table
+aws rds describe-db-instances --query 'DBInstances[].DBInstanceIdentifier' --output table
+aws cloudformation describe-stacks --query 'Stacks[].StackName' --output table
+aws budgets describe-budgets --account-id 300053505080 --query 'Budgets[].BudgetName' --output table
 ```
 
-5. Remove local deployment artifacts you no longer need: `infra/aws/generated/` (kubeconfigs, app passwords, caches), `terraform.tfstate*`, `terraform.tfplan`, and `.terraform/`. They are gitignored. Keep `terraform.tfvars` out of Git too. The EC2 key pair is free to keep. GHCR packages, GitHub Pages, and the GitHub repository are free; delete the packages in GitHub if you want them removed.
+5. Remove local artifacts you no longer need: `infra/aws/generated/` (kubeconfigs, app passwords, logs, caches), `terraform.tfstate*`, `tfplan`, and `.terraform/`. They are gitignored. Keep `terraform.tfvars` out of Git too. The EC2 key pair is free to keep. GHCR packages, GitHub Pages, and the GitHub repository are free; delete the packages in GitHub if you want them removed.
 
-If you only need a short break rather than teardown, stop the manager instance to save its compute; RDS, EIP, public IPv4 addresses, and worker instances still incur charges. Full teardown is the only reliable way to stop the meter.
+Stopping EC2 instances is **not** a full pause: stopped instances still bill EBS, RDS still bills storage, and Elastic IPs/public IPv4 addresses keep billing while allocated; RDS restarts automatically after 7 days stopped. Full teardown is the only reliable way to stop the meter. The `$100` Budget is an alert, not a hard spending cap.
 
-## 10. Troubleshooting
+## 11. Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
-| `terraform plan` cannot find key pair | Run `aws ec2 describe-key-pairs --region ap-southeast-1`. Set `ssh_key_name` to the real name or use `create_key_pair = true` with `ssh_public_key_path`. |
-| SSH to manager times out | `admin_cidr` must be your current public IP `/32`. Update `terraform.tfvars`, run `terraform apply`, and confirm the manager SG allows 22 from it. |
-| Manager bootstrap failed | Read `/var/log/ecommerce-bootstrap.log` and `/var/log/cloud-init-output.log`; rerun `sudo /usr/local/sbin/ecommerce-manager-bootstrap.sh`. K3s uses port 6444 for its own API so HAProxy can own 6443 and 80. |
-| `preflight.sh` says no CAPA AMI | Re-render with a supported patch: `KUBERNETES_VERSION=v1.35.x bash infra/aws/capi/render-cluster.sh`, then apply again. |
-| CloudFront returns 502 before the workload cluster exists | Expected. It should return 200 after NGF and the gateway are deployed; error caching is off. |
-| CloudFront still returns 502 after deploy | On the manager: `sudo systemctl start haproxy-sync.service`, inspect `sudo journalctl -u haproxy-sync.service -n 40`, `sudo cat /etc/haproxy/haproxy.cfg`, `curl -i http://127.0.0.1/healthz`, and check NGF/gateway pods. |
+| `terraform apply` says `The specified instance type is not eligible for Free Tier` | AWS Free plan only allows Free Tier eligible types. Keep `manager_instance_type = "t4g.small"` (default) and CAPI `t4g.small`; `t4g.medium` requires a Paid plan. |
+| EC2 rejects a security group rule description (`Invalid rule description`) | Descriptions may only use `a-zA-Z0-9. _-:/()#,@[]+=&;{}!$*` (no apostrophes or angle brackets). Current code sanitizes them; if you edited descriptions, remove those characters. |
+| `terraform plan` cannot find the key pair | Run `aws ec2 describe-key-pairs --region ap-southeast-1`. Either set `ssh_key_name`/`create_key_pair = true` with `ssh_public_key_path`, or reuse the existing name with `create_key_pair = false`. |
+| SSH to the manager times out or is refused | `admin_cidr` must be your current public IP `/32` (`curl -s https://checkip.amazonaws.com`). Update `terraform.tfvars` and run `terraform apply`; the manager SG allows 22 and 6443 only from it. |
+| SSH says `Permission denied (publickey)` for the scripts | The key has a passphrase only the terminal agent knows. Remove it (`ssh-keygen -p -f ~/.ssh/ecommerce-aws -N ""`) or run in a shell with `ssh-agent` loaded, with the matching AWS key pair. |
+| `ssh-keygen -p` says `Saving key failed: Permission denied` | The key file ACL is read-only. From PowerShell: `icacls "$env:USERPROFILE\.ssh\ecommerce-aws" /grant:r "$env:USERNAME:F"`, then retry. |
+| Manager bootstrap failed or cloud-init took long | Read `/var/log/ecommerce-bootstrap.log` and `/var/log/cloud-init-output.log`; rerun `sudo /usr/local/sbin/ecommerce-manager-bootstrap.sh` (idempotent). K3s uses port 6444 for its own API so HAProxy can own 6443 and 80. |
+| HTTPS serves the self-signed certificate (`issuer=CN = api...`) after certbot said success | `certbot certonly` does not run global renewal hooks on initial issuance; the current bootstrap calls the deploy hook explicitly. Recovery: `sudo RENEWED_LINEAGE=/etc/letsencrypt/live/$HOST /etc/letsencrypt/renewal-hooks/deploy/haproxy-api-cert.sh && sudo systemctl reload haproxy`. Check `sudo tail -40 /var/log/letsencrypt/letsencrypt.log`. |
+| certbot provisioning failed (DNS, port 80, rate limit) | Confirm `API_HOSTNAME` resolves to `MANAGER_PUBLIC_IP` (`getent ahostsv4 $API_HOSTNAME`), port 80 is open to the internet from the manager SG, and `curl -sI http://$API_HOSTNAME/` hits the manager. Check `/var/log/letsencrypt/letsencrypt.log`; fix and rerun bootstrap (`certbot.timer` retries renewals twice daily). |
+| `preflight.sh` says no CAPA AMI for `v1.35.7` | Re-render with a supported patch: `KUBERNETES_VERSION=v1.35.x bash infra/aws/capi/render-cluster.sh`, then apply again. |
+| `install-capi-tools.sh` fails version check | clusterctl prints `v1.15.0` and clusterawsadm prints `2.13.1`; the script compares both without the `v`. Pull the latest `main`. |
+| CloudFormation bootstrap stack fails | Check Events in the AWS console for `cluster-api-provider-aws-sigs-k8s-io`; the manager instance role has AdministratorAccess. Re-run `bash infra/aws/scripts/install-capi-tools.sh`. |
+| `https://<api>/healthz` returns 502/503 | Expected before the workload cluster and gateway exist. After `deploy-app.sh`, verify HAProxy `:443`, backend servers in `/etc/haproxy/haproxy.cfg`, NGF and gateway pods, migration Jobs, and run `sudo systemctl start haproxy-sync.service`. |
 | Workload nodes stay NotReady or Machines not Running | Check Calico and AWS CCM: `kubectl -n kube-system get pods -l k8s-app=calico-node` and `-l k8s-app=aws-cloud-controller-manager`; check providerIDs on Nodes; inspect `kubectl -n capa-system logs deploy/capa-controller-manager --tail=80`. |
 | CAPA controllers cannot call AWS | Manager instance profile must exist and IMDS hop limit must be 2. Check `aws sts get-caller-identity` on the manager and `kubectl -n capa-system logs`. |
-| `init-rds.sh` cannot connect to RDS | Run `preflight.sh`; RDS SG must allow 5432 from manager and workload SGs; RDS must be in the same VPC. Check `aws secretsmanager get-secret-value --secret-id $RDS_MASTER_SECRET_ARN`. |
-| Pods fail with `401 Unauthorized` pulling GHCR | Make the three packages public, or set `GHCR_TOKEN` and rerun `deploy-app.sh`. Check with `docker manifest inspect ghcr.io/davidk4leido5/ecommerce-gateway:latest` after `docker logout ghcr.io`. |
-| Pages loads but product list errors | Set the `API_BASE_URL` repository variable to `https://<dist>.cloudfront.net` (no trailing slash) and rerun `frontend-pages.yml`. Confirm gateway `CORS_ORIGINS` is `https://davidk4leido5.github.io`. Check browser DevTools Network/Console. |
-| CORS error in browser | CORS origin must be scheme + host only, no path (`https://davidk4leido5.github.io`). Verify with the `OPTIONS` curl above; inspect `kubectl -n ecommerce get deploy gateway -o jsonpath='{...env}'`. |
-| Terraform destroy fails on VPC dependencies | Delete the CAPI workload cluster first and wait for EC2/EBS/ENIs to disappear; CloudFront and RDS may still be deleting. Then rerun `terraform destroy`. |
-| Terraform state lost or resources orphaned | State is local (`terraform.tfstate`); do not delete it while resources exist. Orphaned manual resources can be imported or deleted in the console/CLI. |
+| `init-rds.sh` cannot connect to RDS | Run `preflight.sh`; the RDS SG must allow 5432 from manager and workload SGs; RDS must be in the same VPC. Check `aws secretsmanager get-secret-value --secret-id $RDS_MASTER_SECRET_ARN --query SecretString --output text | jq 'keys'`. |
+| Pods fail with `401 Unauthorized` pulling GHCR | Make the three packages public, or export `GHCR_TOKEN` / `GHCR_USERNAME` and rerun `deploy-app.sh`. Check with `docker manifest inspect ghcr.io/davidk4leido5/ecommerce-gateway:latest` after `docker logout ghcr.io`. |
+| Pages loads but product list errors | Set the `API_BASE_URL` repository variable to `terraform output -raw api_base_url` (no trailing slash) and rerun `frontend-pages.yml`. Confirm gateway `CORS_ORIGINS` is `https://davidk4leido5.github.io`; check browser DevTools Network/Console for TLS or CORS errors. |
+| CORS error in browser | The CORS origin is scheme + host only, no path (`https://davidk4leido5.github.io`). Verify with the `OPTIONS` curl in section 8. |
+| `aws-down.sh` says instances are still terminating | CAPA can take a few minutes to delete nodes. Re-run `bash infra/aws/scripts/aws-down.sh --yes`; it skips already-deleted resources and continues from Terraform destroy. |
+| Terraform destroy fails on VPC dependencies | Delete the CAPI workload cluster first and wait for EC2/EBS/ENIs to disappear; RDS and security groups may still be deleting. Rerun `terraform destroy`. |
+| Terraform state lost or resources orphaned | State is local (`terraform.tfstate`); do not delete it while resources exist. Orphaned manual resources can be imported or deleted with the CLI. |
 
-## 11. Learning notes
+## 12. Learning notes
 
-- **Terraform** files are split by concern in `infra/aws/terraform`: `vpc.tf`, `security-groups.tf`, `iam.tf`, `manager.tf`, `rds.tf`, `cloudfront.tf`, `budget.tf`, `outputs.tf`. Read `templates/user-data.yaml.tftpl` and `files/bootstrap.sh` to see how the manager bootstraps K3s and HAProxy.
+- **Terraform** files are split by concern in `infra/aws/terraform`: `vpc.tf`, `security-groups.tf`, `iam.tf`, `manager.tf`, `rds.tf`, `budget.tf`, `outputs.tf`. Read `templates/user-data.yaml.tftpl`, `files/bootstrap.sh`, and `files/haproxy.cfg.tmpl` to see how the manager bootstraps K3s, certbot, and HAProxy.
 - **CAPI/CAPA** manifests are in `infra/aws/capi/templates/cluster.yaml.tpl`; the `capi` namespace objects are the Cluster, AWSCluster, KubeadmControlPlane, MachineDeployments, and KubeadmConfigTemplates. `clusterctl describe cluster ecommerce-workload -n capi` is a good live view.
-- **HAProxy sync** is a systemd timer on the manager that reads CAPI Machines every 10 seconds and rewrites `/etc/haproxy/haproxy.cfg`; it is the glue between the static Elastic IP and dynamic workload nodes.
-- **RDS** is private, encrypted, and uses Secrets Manager for the master password; app users and databases are created by `init-rds.sh` and app passwords live only in the gitignored `infra/aws/generated/` directory and Kubernetes Secrets.
+- **HAProxy sync** is a systemd timer on the manager that reads CAPI Machines every 10 seconds and rewrites `/etc/haproxy/haproxy.cfg`: `:443` terminates TLS and forwards to all workload nodes on `:30080`; `:6443` passthrough goes to the control plane; `:80` serves ACME and redirects. It is the glue between the static Elastic IP and dynamic workload nodes.
+- **RDS** is private, encrypted, and uses Secrets Manager for the master password; app users and databases are created by `init-rds.sh` and app passwords live only in the gitignored `infra/aws/generated/` directory and Kubernetes Secrets. The `psql` package on the manager is only the client.
 - **GitHub Actions** has three workflows: `ci.yml` (typecheck/test/build), `images.yml` (GHCR images), and `frontend-pages.yml` (static storefront to Pages).
+- **Lifecycle scripts:** `infra/aws/scripts/aws-down.sh`, `aws-up.sh`, and `lifecycle-lib.sh`; read their headers (`--help`) for the step list, state file, and resume behavior.
 
-## 12. Known limitations
+## 13. Known limitations
 
 - Manager IAM role uses `AdministratorAccess` for the demo so CAPA and `clusterawsadm` can create resources. For production, scope IAM down and use a remote Terraform backend with encryption and locking.
-- Single control-plane node; no HA. RDS is Single-AZ. Workload nodes have public IPs (cost included in the estimate).
+- Single control-plane node; no HA. RDS is Single-AZ. Workload nodes have public IPs (cost included in the estimate). The manager is the single public entry point; if it fails, the workload cluster keeps running but the public API is down until the manager is restored.
+- No CDN, WAF, or caching in front of the API. Let's Encrypt certificates renew via `certbot.timer`; there is no expiry monitoring, so check `openssl x509 ... -enddate` or `sudo certbot certificates` occasionally. A custom domain is more durable than the default `sslip.io` hostname (which depends on a third-party wildcard DNS service and the manager EIP).
 - CAPA v2.13.1 uses the CAPI v1beta1 provider contract. CAPI v1.15 still serves those APIs, but CAPI v1.16 removes them; upgrade CAPA and move manifests to v1beta2 before upgrading CAPI.
 - No Prometheus/Grafana stack is installed on AWS in this phase; the local observability stack remains in `infra/observability`. App `/metrics` endpoints are available if you add scraping later.
 - Cluster Autoscaler is optional and not live-tested. HPA (pods) works with metrics-server.
-- GHCR packages must be public or pulled with a token. CloudFront uses its default domain; no custom domain or ACM certificate is configured.
-- The AWS workload does not use EBS PVCs; RDS is external. If you add stateful workloads, install the AWS EBS CSI driver.
+- GHCR packages must be public or pulled with a token. CloudFront is not used. The AWS workload does not use EBS PVCs; RDS is external. If you add stateful workloads, install the AWS EBS CSI driver.
 - The local Terraform state contains resource metadata and the RDS secret ARN, not the RDS password. Protect it and consider an S3 backend for teams.
+- The lifecycle scripts (`aws-down.sh`/`aws-up.sh`) and all AWS assets are validated statically and with mocks, not yet exercised end to end against a live AWS account; iterate on any live-only detail.

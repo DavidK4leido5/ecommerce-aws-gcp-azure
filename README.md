@@ -16,7 +16,7 @@ Three NestJS microservices talk over gRPC, run behind Gateway API + NGINX Gatewa
 | Observability | kube-prometheus-stack (Prometheus + Grafana), provisioned dashboard, PodMonitor |
 | Load test | k6 |
 | Package manager | pnpm workspace (apps + packages) |
-| AWS target | GitHub Pages storefront, CloudFront HTTPS API, EC2/K3s manager + CAPI/CAPA kubeadm workload cluster, RDS PostgreSQL |
+| AWS target | GitHub Pages storefront, self-hosted HTTPS API on the manager (HAProxy + Let's Encrypt), EC2/K3s manager + CAPI/CAPA kubeadm workload cluster, RDS PostgreSQL |
 | Delivery | GitHub Actions (CI, GHCR images, GitHub Pages) |
 
 ## Architecture
@@ -48,11 +48,12 @@ Checkout saga: create order -> reserve stock -> create payment -> confirm stock 
 
 The AWS path is implemented in this repo and run with CLI + Terraform, not the console. Start with the step-by-step [AWS deployment guide](docs/aws-deployment.md); the component details live in [infra/aws/terraform/README.md](infra/aws/terraform/README.md), [infra/aws/capi/README.md](infra/aws/capi/README.md), and [infra/aws/addons/README.md](infra/aws/addons/README.md).
 
-- **Storefront:** GitHub Pages at `https://davidk4leido5.github.io/ecommerce-aws-gcp-azure/`, deployed by `.github/workflows/frontend-pages.yml`. The API base is configured with the `API_BASE_URL` repository variable once the AWS API is up.
-- **Images:** `.github/workflows/images.yml` builds and pushes `ghcr.io/davidk4leido5/ecommerce-{gateway,inventory,payments}:latest` to GHCR.
-- **Infrastructure:** `infra/aws/terraform` creates the VPC, manager EC2/K3s, RDS PostgreSQL, CloudFront HTTPS API, IAM, and optional AWS Budget. `infra/aws/capi` + `infra/aws/scripts` create the CAPI/CAPA workload cluster, add-ons, RDS databases/users, and deploy the app. `infra/k8s/overlays/aws` is the AWS Kustomize overlay.
-- **Cost:** roughly USD 155-160/month on demand in `ap-southeast-1` for the full stack. Tear it down when idle; the guide covers teardown.
-- **Validation:** the AWS assets are statically validated (Terraform `fmt`/`validate`/mocked `test`, cloud-init and HAProxy container tests, kubeconform, Kustomize, ShellCheck, bash syntax) but have not been provisioned by the repo maintainers. You run them in your own AWS account and can iterate on any live-only issues.
+- **Storefront:** GitHub Pages at `https://davidk4leido5.github.io/ecommerce-aws-gcp-azure/`, deployed by `.github/workflows/frontend-pages.yml`. The API base is configured with the `API_BASE_URL` repository variable (`terraform output -raw api_base_url`).
+- **Images:** `.github/workflows/images.yml` builds and pushes `ghcr.io/davidk4leido5/ecommerce-{gateway,inventory,payments}:latest` to GHCR (make the packages public, or provide a `read:packages` token).
+- **Infrastructure:** `infra/aws/terraform` creates the VPC, manager EC2/K3s, self-hosted HTTPS on the manager (HAProxy + Let's Encrypt/certbot, no CloudFront or AWS load balancer), RDS PostgreSQL, IAM, and optional AWS Budget. `infra/aws/capi` + `infra/aws/scripts` create the CAPI/CAPA workload cluster, add-ons, RDS databases/users, and deploy the app. `infra/k8s/overlays/aws` is the AWS Kustomize overlay.
+- **Lifecycle:** `bash infra/aws/scripts/aws-down.sh` tears down the workload cluster, CAPA CloudFormation stack, and Terraform baseline to stop all charges; `bash infra/aws/scripts/aws-up.sh` recreates everything, redeploys the app, and updates the Pages `API_BASE_URL`. Both are resume-friendly and prompt before destructive or billable actions.
+- **Cost:** roughly USD 128-130/month on demand in `ap-southeast-1` for the full stack (five `t4g.small` EC2 instances, EBS, RDS `db.t4g.micro`, public IPv4). All EC2 instances use `t4g.small`, which is Free Tier eligible, so the defaults work on a new AWS Free plan account. The optional `$100` AWS Budget is an alert only, not a hard cap; tear down when idle.
+- **Validation:** the AWS assets are statically validated (Terraform `fmt`/`validate`/mocked `test`, cloud-init and HAProxy container tests, kubeconform, Kustomize, ShellCheck, bash syntax) and have also been exercised in a live AWS account (Terraform apply, manager bootstrap with Let's Encrypt issuance, CAPI workload cluster, RDS init, and app deployment); the one-command lifecycle scripts are mock-tested, not yet exercised live end to end.
 
 ## Prerequisites
 
@@ -179,9 +180,9 @@ infra/
   observability/              kube-prometheus-stack values, PodMonitor, dashboard JSON, install script
   load/                       k6 load script and run wrapper
   qa/                         repeatable API E2E and load/HPA verification scripts
-  aws/terraform/              AWS VPC, manager EC2/K3s, RDS, CloudFront, IAM, budget, HAProxy sync
+  aws/terraform/              AWS VPC, manager EC2/K3s + HAProxy/certbot TLS, RDS, IAM, budget, HAProxy sync
   aws/capi/                   CAPI/CAPA workload cluster templates, add-ons, version notes
-  aws/scripts/                CAPI bootstrap, RDS init, and app deployment scripts (run on the manager)
+  aws/scripts/                CAPI bootstrap, RDS init, app deployment, and aws-down.sh/aws-up.sh lifecycle scripts
   aws/addons/                 NGF/metrics-server values and optional Cluster Autoscaler
 scripts/
   build-pages.mjs            GitHub Pages artifact builder (copies storefront, writes config.js)
@@ -218,5 +219,5 @@ Checkout responses: `201` paid order, `200` idempotent replay, `400` validation/
 
 ## Cloud roadmap
 
-- **AWS (implemented):** Terraform baseline, self-hosted manager K3s + CAPI/CAPA workload cluster, RDS PostgreSQL, CloudFront HTTPS API, GitHub Pages storefront, and GHCR images. Start with [docs/aws-deployment.md](docs/aws-deployment.md).
+- **AWS (implemented):** Terraform baseline, self-hosted manager K3s + CAPI/CAPA workload cluster, self-hosted HTTPS API on the manager (HAProxy + Let's Encrypt, no CloudFront), RDS PostgreSQL, GitHub Pages storefront, GHCR images, and one-command lifecycle scripts. Start with [docs/aws-deployment.md](docs/aws-deployment.md).
 - **GCP and Azure:** planned next; the repo name reflects the multi-cloud goal. The service images, Kustomize base, Gateway API resources, HPA settings, Prometheus/Grafana stack, and storefront workflow are designed to be reused.
