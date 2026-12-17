@@ -2,7 +2,7 @@
 # Together with the required podAntiAffinity in ../kustomization.yaml and payments-md 1-2,
 # a second payments pod only runs once CAPA has added a second payments t3.micro VPS.
 # Same 60% CPU-of-request target and fast demo behavior as gateway-hpa / inventory-hpa
-# in infra/k8s/base/hpa.yaml; requests/limits (500m / 1000m) are raised by the overlay.
+# in infra/k8s/base/hpa.yaml; requests/limits (500m / 1500m) are raised by the overlay.
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:

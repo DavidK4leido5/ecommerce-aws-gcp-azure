@@ -353,10 +353,63 @@ function Meter({ label, value, max, pct }: { label: string; value: string; max?:
   );
 }
 
+function percentOf(value: number | null, base: number | null | undefined): number | null {
+  return value !== null && typeof base === 'number' && Number.isFinite(base) && base > 0 ? (value / base) * 100 : null;
+}
+
+function podCpuPercent(pod: OpsPod): number | null {
+  return percentOf(pod.cpuMilli, pod.requests?.cpuMilli);
+}
+
+function podMemoryPercent(pod: OpsPod): number | null {
+  return percentOf(pod.memoryMi, pod.limits?.memoryMi ?? pod.requests?.memoryMi);
+}
+
+function PodUsageRows({ pods }: { pods: readonly OpsPod[] }) {
+  const rows = pods.filter((pod) => pod.service !== 'ingress' && pod.service !== 'other');
+  if (rows.length === 0) return null;
+  return (
+    <div className="ops-pod-usage" aria-label="Per-pod CPU and memory, one pod per VPS">
+      <div className="ops-pod-usage-head">
+        <span>Per-pod CPU / memory</span>
+        <span>1 pod = 1 VPS</span>
+      </div>
+      {rows.map((pod) => {
+        const cpuPct = podCpuPercent(pod);
+        const memPct = podMemoryPercent(pod);
+        const cpuBase = pod.requests?.cpuMilli ?? null;
+        const memBase = pod.limits?.memoryMi ?? pod.requests?.memoryMi ?? null;
+        return (
+          <div key={pod.name} className={`ops-pod-usage-row${pod.ready ? '' : ' is-pending'}`}>
+            <div className="ops-pod-usage-top">
+              <code>{shortPodName(pod.name)}</code>
+              <span>{pod.node ? pod.node.split('.')[0] : pod.phase}</span>
+            </div>
+            <div className="ops-pod-usage-metrics">
+              <span>
+                CPU {pod.cpuMilli === null ? 'n/a' : formatCpuMilli(pod.cpuMilli)}
+                {cpuBase !== null && cpuBase > 0 ? ` / ${formatCpuMilli(cpuBase)}` : ''}
+                {cpuPct === null ? '' : ` (${Math.round(cpuPct)}%)`}
+              </span>
+              <span>
+                MEM {pod.memoryMi === null ? 'n/a' : formatMemoryMi(pod.memoryMi)}
+                {memBase !== null && memBase > 0 ? ` / ${formatMemoryMi(memBase)}` : ''}
+                {memPct === null ? '' : ` (${Math.round(memPct)}%)`}
+              </span>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function NodeFacts({ node }: { node: OpsNode }) {
   const pct = nodeMeterPct(node);
   const cpuUsed = node.usage?.cpuMilli ?? null;
   const memUsed = node.usage?.memoryMi ?? null;
+  const cpuText = cpuUsed === null ? 'n/a' : `${formatCpuMilli(cpuUsed)}${pct.cpu === null ? '' : ` (${Math.round(pct.cpu)}%)`}`;
+  const memText = memUsed === null ? 'n/a' : `${formatMemoryMi(memUsed)}${pct.memory === null ? '' : ` (${Math.round(pct.memory)}%)`}`;
   return (
     <>
       <p className="ops-node-meta">
@@ -369,13 +422,13 @@ function NodeFacts({ node }: { node: OpsNode }) {
       <div className="ops-meters">
         <Meter
           label="CPU"
-          value={cpuUsed === null ? 'n/a' : formatCpuMilli(cpuUsed)}
+          value={cpuText}
           max={cpuUsed === null ? undefined : formatCpuMilli(node.allocatable.cpuMilli)}
           pct={pct.cpu}
         />
         <Meter
           label="MEM"
-          value={memUsed === null ? 'n/a' : formatMemoryMi(memUsed)}
+          value={memText}
           max={memUsed === null ? undefined : formatMemoryMi(node.allocatable.memoryMi)}
           pct={pct.memory}
         />
@@ -385,12 +438,19 @@ function NodeFacts({ node }: { node: OpsNode }) {
 }
 
 function AppPodChip({ pod }: { pod: OpsPod }) {
-  const cpu = pod.cpuMilli === null ? 'n/a' : formatCpuMilli(pod.cpuMilli);
-  const mem = pod.memoryMi === null ? 'n/a' : formatMemoryMi(pod.memoryMi);
+  const cpuPct = podCpuPercent(pod);
+  const memPct = podMemoryPercent(pod);
+  const cpu = pod.cpuMilli === null ? 'n/a' : `${formatCpuMilli(pod.cpuMilli)}${cpuPct === null ? '' : ` (${Math.round(cpuPct)}%)`}`;
+  const mem = pod.memoryMi === null ? 'n/a' : `${formatMemoryMi(pod.memoryMi)}${memPct === null ? '' : ` (${Math.round(memPct)}%)`}`;
+  const detail = [
+    `${pod.name} · ${pod.phase} · ${pod.ready ? 'ready' : 'not ready'}`,
+    cpuPct === null ? null : `CPU ${Math.round(cpuPct)}% of ${formatCpuMilli(pod.requests?.cpuMilli ?? 0)} request`,
+    memPct === null ? null : `MEM ${Math.round(memPct)}% of ${formatMemoryMi(pod.limits?.memoryMi ?? pod.requests?.memoryMi ?? 0)} ${pod.limits?.memoryMi ? 'limit' : 'request'}`,
+  ].filter((part): part is string => part !== null).join(' · ');
   return (
     <div
       className={`ops-pod ${pod.ready ? 'ops-pod--ready' : 'ops-pod--not-ready'}`}
-      title={`${pod.name} · ${pod.phase} · ${pod.ready ? 'ready' : 'not ready'}`}
+      title={detail}
     >
       <div className="ops-pod-top">
         <span className="ops-pod-dot" aria-hidden="true" />
@@ -646,19 +706,22 @@ function ServicePoolCard({
               </span>
             </div>
             <div className="ops-hpa-cell">
-              <span className="ops-hpa-cell-label">Current CPU</span>
+              <span className="ops-hpa-cell-label">HPA avg CPU</span>
               <span className="ops-hpa-cell-value">
                 {hpaCpu === null ? '-' : Math.round(hpaCpu)}
                 <span className="ops-hpa-unit">%</span>
               </span>
-              <span className="ops-hpa-cell-sub">target {target === null ? '-' : `${Math.round(target)}%`}</span>
+              <span className="ops-hpa-cell-sub">
+                avg across {pods.filter((pod) => pod.service === service && pod.ready).length || 0} ready pod(s){' '}
+                <span aria-hidden="true">·</span> target {target === null ? '-' : `${Math.round(target)}%`}
+              </span>
             </div>
           </div>
           {hpaCpu !== null && (
             <div
               className="ops-hpa-bar"
               role="meter"
-              aria-label={`${service} HPA current CPU`}
+              aria-label={`${service} HPA average CPU across pods`}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={Math.round(clampPct(hpaCpu))}
@@ -668,6 +731,7 @@ function ServicePoolCard({
               {targetPct !== null && <span className="ops-hpa-bar-target" style={{ left: `${targetPct}%` }} />}
             </div>
           )}
+          <PodUsageRows pods={pods} />
           <CpuSparkline samples={cpuSamples} target={target} service={service} />
         </div>
       ) : (

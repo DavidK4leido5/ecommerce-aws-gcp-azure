@@ -529,6 +529,10 @@ describe('Prometheus metrics mapping', () => {
     expect(OPS_METRIC_DEFINITIONS[2].query).toBe(
       '1000 * histogram_quantile(0.95, sum by (le) (rate(ecommerce_http_request_duration_seconds_bucket{namespace="ecommerce"}[1m])))',
     );
+    // Error numerators default to 0 so an error-free window renders 0% instead of "No samples".
+    for (const index of [1, 4, 6]) {
+      expect(OPS_METRIC_DEFINITIONS[index].query).toMatch(/^100 \* \(sum\(rate\([^)]*\)\) or vector\(0\)\) \/ clamp_min\(/);
+    }
     expect(OPS_METRIC_DEFINITIONS[4].query).toContain('status!="ok"');
     expect(OPS_METRIC_DEFINITIONS[6].query).toContain('status!~"OK"');
     expect(OPS_METRIC_DEFINITIONS.every((entry) => entry.query.includes('namespace="ecommerce"'))).toBe(true);
@@ -700,5 +704,54 @@ describe('ops query parameter parsing', () => {
     expect(parseLogsService('GATEWAY')).toBeNull();
     expect(parseLogsService('gateway,inventory')).toBeNull();
     expect(parseLogsService(['gateway'])).toBeNull();
+  });
+});
+
+describe('mapPods resource context', () => {
+  it('sums container requests and limits so the dashboard can show per-pod CPU% and memory%', () => {
+    const pods = [
+      {
+        metadata: { name: 'gateway-6d9f7c8b5-abcde', labels: { 'app.kubernetes.io/component': 'gateway' } },
+        spec: {
+          nodeName: 'ip-10-30-0-14',
+          containers: [
+            {
+              resources: {
+                requests: { cpu: '250m', memory: '128Mi' },
+                limits: { cpu: '1000m', memory: '512Mi' },
+              },
+            },
+            {
+              resources: {
+                requests: { cpu: '250m', memory: '64Mi' },
+                limits: { cpu: '500m', memory: '128Mi' },
+              },
+            },
+          ],
+        },
+        status: { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] },
+      },
+      {
+        metadata: { name: 'inventory-pending', labels: { 'app.kubernetes.io/component': 'inventory' } },
+        spec: { containers: [{ resources: { requests: { cpu: '500m', memory: '128Mi' } } }] },
+        status: { phase: 'Pending' },
+      },
+      {
+        metadata: { name: 'no-resources', labels: { 'app.kubernetes.io/component': 'payments' } },
+        spec: { containers: [{ resources: {} }] },
+        status: { phase: 'Pending' },
+      },
+    ];
+    const usage = indexPodMetrics({ items: [] });
+    const mapped = mapPods(pods, usage);
+    const byName = new Map(mapped.map((pod) => [pod.name, pod]));
+    expect(byName.get('gateway-6d9f7c8b5-abcde')).toMatchObject({
+      requests: { cpuMilli: 500, memoryMi: 192 },
+      limits: { cpuMilli: 1500, memoryMi: 640 },
+    });
+    expect(byName.get('inventory-pending')).toMatchObject({ requests: { cpuMilli: 500, memoryMi: 128 } });
+    expect(byName.get('inventory-pending')?.limits).toBeUndefined();
+    expect(byName.get('no-resources')?.requests).toBeUndefined();
+    expect(byName.get('no-resources')?.limits).toBeUndefined();
   });
 });

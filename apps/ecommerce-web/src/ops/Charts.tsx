@@ -314,7 +314,7 @@ function MetricChart({ spec, series, windowMinutes, stepSeconds }: MetricChartPr
   );
 }
 
-/** Small LOCAL CPU sparkline: the browser samples the latest HPA CPU% per overview snapshot. */
+/** Small LOCAL sparkline: the browser samples the latest HPA average CPU% per overview snapshot. */
 export function CpuSparkline({
   samples,
   target,
@@ -356,7 +356,7 @@ export function CpuSparkline({
     .join(' ');
   const lastPoint = segment.length > 0 ? segment[segment.length - 1] : null;
 
-  let summary = `${service} local CPU trail, ${recent.length} of ${totalSlots} samples`;
+  let summary = `${service} HPA average CPU trail across ready pods, ${recent.length} of ${totalSlots} samples`;
   if (lastValue !== null) summary += `, latest ${Math.round(lastValue)} percent`;
   if (target !== null) summary += `, target ${target} percent`;
   summary += '.';
@@ -364,7 +364,7 @@ export function CpuSparkline({
   return (
     <div className={`ops-spark ops-spark--${service}`}>
       <div className="ops-spark-head">
-        <span>Local CPU trail</span>
+        <span>HPA avg CPU trail</span>
         <span>
           {recent.length}/{MAX_CPU_SAMPLES} samples
         </span>
@@ -495,7 +495,8 @@ export function MetricsSection({ metrics, metricsError, metricsUpdatedAt, authRe
           <h2 id="ops-metrics-title">Service metrics</h2>
           <p className="ops-section-sub">
             Prometheus range queries <span aria-hidden="true">·</span> {windowMinutes}m window <span aria-hidden="true">·</span>{' '}
-            {stepSeconds}s step. Latest sample sits at the top of each panel.
+            {stepSeconds}s step. Latest sample sits at the top of each panel. Error rates read 0% when no errors
+            are recorded; payments stays at 0 during a products-only load test.
           </p>
         </div>
         <div className="ops-section-side">

@@ -43,7 +43,17 @@ export interface KubeNode {
 
 export interface KubePod {
   metadata?: KubeObjectMeta | null;
-  spec?: { nodeName?: string | null } | null;
+  spec?: {
+    nodeName?: string | null;
+    containers?:
+      | {
+          resources?: {
+            requests?: { cpu?: string; memory?: string } | null;
+            limits?: { cpu?: string; memory?: string } | null;
+          } | null;
+        }[]
+      | null;
+  } | null;
   status?: {
     phase?: string | null;
     conditions?: { type?: string; status?: string }[] | null;
@@ -152,6 +162,10 @@ export interface OpsPodOverview {
   restarts: number;
   cpuMilli: number | null;
   memoryMi: number | null;
+  /** Sum of container CPU/memory requests; absent when the pod reports none. */
+  requests?: OpsUsage;
+  /** Sum of container CPU/memory limits; absent when the pod reports none. */
+  limits?: OpsUsage;
 }
 
 export interface OpsHpaOverview {
@@ -388,6 +402,19 @@ export function mapNodes(nodes: readonly KubeNode[], usage: OpsUsageMap): OpsNod
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
+function podResources(pod: KubePod, kind: 'requests' | 'limits'): OpsUsage | undefined {
+  let cpuMilli: number | null = null;
+  let memoryMi: number | null = null;
+  for (const container of pod.spec?.containers ?? []) {
+    const resource = container.resources?.[kind];
+    const cpu = parseCpuMilli(resource?.cpu);
+    if (cpu !== null) cpuMilli = (cpuMilli ?? 0) + cpu;
+    const memory = parseMemoryMi(resource?.memory);
+    if (memory !== null) memoryMi = (memoryMi ?? 0) + memory;
+  }
+  return cpuMilli === null && memoryMi === null ? undefined : { cpuMilli, memoryMi };
+}
+
 export function mapPods(pods: readonly KubePod[], usage: OpsUsageMap): OpsPodOverview[] {
   return pods
     .filter((pod) => typeof pod.metadata?.name === 'string' && pod.metadata.name !== '')
@@ -403,6 +430,8 @@ export function mapPods(pods: readonly KubePod[], usage: OpsUsageMap): OpsPodOve
         0,
       );
       const podUsage = usage.get(name);
+      const requests = podResources(pod, 'requests');
+      const limits = podResources(pod, 'limits');
       return {
         name,
         service,
@@ -413,6 +442,8 @@ export function mapPods(pods: readonly KubePod[], usage: OpsUsageMap): OpsPodOve
         restarts,
         cpuMilli: podUsage?.cpuMilli ?? null,
         memoryMi: podUsage?.memoryMi ?? null,
+        ...(requests ? { requests } : {}),
+        ...(limits ? { limits } : {}),
       };
     })
     .sort((a, b) => a.name.localeCompare(b.name));
@@ -547,7 +578,7 @@ export const OPS_METRIC_DEFINITIONS: readonly OpsMetricDefinition[] = [
     key: 'gatewayErrorPct',
     label: 'Gateway 5xx rate',
     unit: '%',
-    query: '100 * sum(rate(ecommerce_http_requests_total{namespace="ecommerce",status=~"5.."}[1m])) / clamp_min(sum(rate(ecommerce_http_requests_total{namespace="ecommerce"}[1m])), 1e-9)',
+    query: '100 * (sum(rate(ecommerce_http_requests_total{namespace="ecommerce",status=~"5.."}[1m])) or vector(0)) / clamp_min(sum(rate(ecommerce_http_requests_total{namespace="ecommerce"}[1m])), 1e-9)',
   },
   {
     key: 'gatewayP95Ms',
@@ -565,7 +596,7 @@ export const OPS_METRIC_DEFINITIONS: readonly OpsMetricDefinition[] = [
     key: 'inventoryErrorPct',
     label: 'Inventory gRPC error rate',
     unit: '%',
-    query: '100 * sum(rate(ecommerce_grpc_requests_total{namespace="ecommerce",service="inventory",status!="ok"}[1m])) / clamp_min(sum(rate(ecommerce_grpc_requests_total{namespace="ecommerce",service="inventory"}[1m])), 1e-9)',
+    query: '100 * (sum(rate(ecommerce_grpc_requests_total{namespace="ecommerce",service="inventory",status!="ok"}[1m])) or vector(0)) / clamp_min(sum(rate(ecommerce_grpc_requests_total{namespace="ecommerce",service="inventory"}[1m])), 1e-9)',
   },
   {
     key: 'paymentsRps',
@@ -577,7 +608,7 @@ export const OPS_METRIC_DEFINITIONS: readonly OpsMetricDefinition[] = [
     key: 'paymentsErrorPct',
     label: 'Payments gRPC error rate',
     unit: '%',
-    query: '100 * sum(rate(ecommerce_grpc_requests_total{namespace="ecommerce",service="payments",status!~"OK"}[1m])) / clamp_min(sum(rate(ecommerce_grpc_requests_total{namespace="ecommerce",service="payments"}[1m])), 1e-9)',
+    query: '100 * (sum(rate(ecommerce_grpc_requests_total{namespace="ecommerce",service="payments",status!~"OK"}[1m])) or vector(0)) / clamp_min(sum(rate(ecommerce_grpc_requests_total{namespace="ecommerce",service="payments"}[1m])), 1e-9)',
   },
 ];
 

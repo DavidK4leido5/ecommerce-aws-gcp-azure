@@ -170,7 +170,7 @@
   <div class="gh" style="left:58px;top:1222px;color:#0f172a">EC2 (VPS) autoscaling flow: dedicated micro VPS pools + HPA + Cluster Autoscaler + CAPA</div>
   <div class="flow" style="left:58px;top:1254px;width:460px;height:86px">
     <div class="fh"><span class="stepnum" style="background:#0f766e">1</span>Traffic rises</div>
-    <div class="fl">k6 load or real users hit the API. HPA sees average CPU above 60% of the pod's CPU request. On AWS, every gateway/inventory/payments pod requests <b>500m CPU / 128Mi</b> (limit 1000m / 512Mi); 60% = 300m.</div>
+    <div class="fl">k6 load or real users hit the API. HPA sees average CPU above 60% of the pod's CPU request. On AWS, every gateway/inventory/payments pod requests <b>500m CPU / 128Mi</b> (limit 1500m / 512Mi); 60% = 300m.</div>
   </div>
   <div class="flow" style="left:586px;top:1254px;width:460px;height:86px">
     <div class="fh"><span class="stepnum" style="background:#0f766e">2</span>HPA asks for a 2nd pod</div>

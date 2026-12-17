@@ -88,6 +88,33 @@ patches:
           name: PROMETHEUS_URL
           value: http://prometheus.observability.svc.cluster.local:9090
 
+  # Resolve the headless inventory/payments Services to every ready pod IP and round_robin
+  # across them. The plain ClusterIP targets pin each gateway pod's HTTP/2 channel to one
+  # backend: during the 2026-12-17 live run all 145k GetStock calls landed on one inventory
+  # pod while the second scaled-out VPS received zero. Strategic merge patch overrides the
+  # base container's existing INVENTORY_GRPC_URL / PAYMENTS_GRPC_URL env by name (no duplicates).
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      namespace: ecommerce
+      name: gateway
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: gateway
+      spec:
+        template:
+          spec:
+            containers:
+              - name: gateway
+                env:
+                  - name: INVENTORY_GRPC_URL
+                    value: dns:///inventory-headless.ecommerce.svc.cluster.local:50051
+                  - name: PAYMENTS_GRPC_URL
+                    value: dns:///payments-headless.ecommerce.svc.cluster.local:50051
+
   # Dedicated VPS pools with ONE APP POD PER VPS (AWS only):
   #   - each service's pods run only on its own pool's nodes (nodeSelector), and
   #   - a required podAntiAffinity on kubernetes.io/hostname stops a second replica of the
@@ -128,6 +155,13 @@ patches:
       - op: replace
         path: /spec/template/spec/containers/0/resources/requests/cpu
         value: 500m
+      # A service pod owns its whole VPS (one app pod per t3.micro, 2 vCPU). The old 1000m
+      # limit capped the hot gateway/inventory pod at half the node while node CPU peaked at
+      # only ~52%, throttling p95 under load. 1500m leaves headroom for Node.js + gRPC + pg
+      # work and for DaemonSet pods; requests stay 500m so the HPA still targets 60% of 500m.
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/limits/cpu
+        value: 1500m
   - target:
       group: apps
       version: v1
@@ -160,7 +194,7 @@ patches:
         value: 500m
       - op: replace
         path: /spec/template/spec/containers/0/resources/limits/cpu
-        value: 1000m
+        value: 1500m
   - target:
       group: apps
       version: v1
@@ -193,7 +227,7 @@ patches:
         value: 500m
       - op: replace
         path: /spec/template/spec/containers/0/resources/limits/cpu
-        value: 1000m
+        value: 1500m
 
   # Migration Jobs are pinned to the same pool as their microservice (transient one-shot pods;
   # the anti-affinity rule applies to the long-running Deployment pods).
@@ -232,7 +266,8 @@ patches:
           ecommerce.microservice: payments
 
   # Per-VPS HPA sizing (AWS only; local base keeps 100m requests, gateway max 2, inventory max 3,
-  # payments fixed at 1). Each service pod requests 500m CPU and limits 1000m; gateway and
+  # payments fixed at 1). Each service pod requests 500m CPU and limits 1500m on a 2 vCPU
+  # t3.micro; gateway and
   # inventory HPA targets stay at 60% of request (300m) from base, payments-hpa.yaml matches.
   # With one app pod per VPS:
   #   - a service at baseline has 1 pod on 1 micro VPS; HPA sees CPU > 300m and asks for 2;

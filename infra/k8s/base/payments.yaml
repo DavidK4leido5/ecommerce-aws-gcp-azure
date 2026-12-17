@@ -109,3 +109,23 @@ spec:
       port: 3000
       targetPort: http
       protocol: TCP
+---
+# Headless mirror for the gateway's round_robin payments gRPC client (see inventory-headless).
+apiVersion: v1
+kind: Service
+metadata:
+  name: payments-headless
+  namespace: ecommerce
+  labels:
+    app.kubernetes.io/name: payments
+    app.kubernetes.io/part-of: ecommerce
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: payments
+    app.kubernetes.io/part-of: ecommerce
+  ports:
+    - name: grpc
+      port: 50051
+      targetPort: grpc
+      protocol: TCP

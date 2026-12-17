@@ -530,7 +530,7 @@ run.
 7. **Cluster Autoscaler + one-app-pod-per-VPS** is installed by default (open-source,
    on the manager) but has not yet been exercised live end to end. It scales
    MachineDeployments only after HPA-scaled pods stay Pending. The AWS overlay uses 500m
-   CPU requests / 1000m limits and HPA max 2 for each of gateway, inventory and payments
+   CPU requests / 1500m limits and HPA max 2 for each of gateway, inventory and payments
    (`payments-hpa.yaml` is AWS-only; base local keeps payments at 1). It pins each app
    Deployment/Job to its pool with `nodeSelector: ecommerce.microservice=<pool>` and adds
    a required `podAntiAffinity` on `kubernetes.io/hostname` per service, so a 2nd replica

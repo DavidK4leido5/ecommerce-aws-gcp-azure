@@ -132,7 +132,7 @@ The API is **self-hosted HTTPS directly on the manager** (no CDN):
   anti-affinity would leave the replacement pod Pending on a one-node pool until CA
   added a node.
 * **HPAs:** the overlay raises gateway/inventory/payments CPU requests to `500m` and
-  limits to `1000m`; gateway and inventory HPA `maxReplicas` become `2` at 60% CPU, and
+  limits to `1500m` (one app pod per 2 vCPU `t3.micro` VPS); gateway and inventory HPA `maxReplicas` become `2` at 60% CPU, and
   `payments-hpa.yaml` adds the payments HPA (min 1, max 2, 60% CPU). Payments is no longer
   fixed at 1 on AWS. At 60% of the 500m request (300m average CPU), HPA asks for a 2nd
   replica of that service; anti-affinity keeps it Pending; CA matches its nodeSelector

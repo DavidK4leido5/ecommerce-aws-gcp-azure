@@ -32,6 +32,8 @@ export interface OpsPod {
   restarts: number;
   cpuMilli: number | null;
   memoryMi: number | null;
+  requests?: OpsUsage;
+  limits?: OpsUsage;
 }
 
 export interface OpsHpa {

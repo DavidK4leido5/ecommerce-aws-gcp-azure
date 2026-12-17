@@ -1700,6 +1700,60 @@ html:has(body.ops-body) {
   opacity: 0.8;
 }
 
+.ops-pod-usage {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--ops-line);
+}
+
+.ops-pod-usage-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--ops-mono);
+  font-size: 0.54rem;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--ops-text-dim);
+}
+
+.ops-pod-usage-row {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ops-pod-usage-row.is-pending .ops-pod-usage-top code {
+  color: var(--ops-amber-bright);
+}
+
+.ops-pod-usage-top {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--ops-mono);
+  font-size: 0.59rem;
+  color: var(--ops-text-dim);
+}
+
+.ops-pod-usage-top code {
+  font-weight: 600;
+  color: var(--ops-text);
+}
+
+.ops-pod-usage-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1px 10px;
+  font-family: var(--ops-mono);
+  font-size: 0.58rem;
+  line-height: 1.45;
+  color: var(--ops-text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
 .ops-hpa--empty {
   gap: 2px;
   font-size: 0.7rem;

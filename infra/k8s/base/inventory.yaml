@@ -96,3 +96,25 @@ spec:
       port: 3000
       targetPort: http
       protocol: TCP
+---
+# Headless mirror used by the gateway's gRPC client. DNS returns every ready inventory pod IP,
+# so @grpc/grpc-js round_robin can spread GetStock calls across replicas instead of pinning
+# one long-lived HTTP/2 connection to a single ClusterIP backend.
+apiVersion: v1
+kind: Service
+metadata:
+  name: inventory-headless
+  namespace: ecommerce
+  labels:
+    app.kubernetes.io/name: inventory
+    app.kubernetes.io/part-of: ecommerce
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: inventory
+    app.kubernetes.io/part-of: ecommerce
+  ports:
+    - name: grpc
+      port: 50051
+      targetPort: grpc
+      protocol: TCP

@@ -152,6 +152,37 @@ This should show stronger evidence than the first pass: non-null samples for `ga
 
 When the evidence is collected, tear down with `bash infra/aws/scripts/aws-down.sh --yes` (from Git Bash with `AWS_PROFILE=ecommerce` and `AWS_REGION=ap-southeast-1`). Do not leave the stack running for later "maybe" tests; baseline is about USD 150-155/month on demand. Existing teardown and account-clean checks are in [aws-deployment.md](aws-deployment.md) sections 9 and 10. Keep `infra/aws/generated/qa-watch-*.json` and other QA outputs if useful, but never commit credentials or `aws-outputs.env`.
 
+## 2026-12-17 live run findings and follow-up fixes
+
+Two live runs happened on the Singapore stack (managed by the user; not rerun by the agent):
+
+1. **16:42 run (node scale-out broken).** Gateway and inventory HPAs reached `2/2` while second pods stayed `Pending` and no VPS was added. Cluster Autoscaler logged repeatedly:
+
+   ```text
+   Failed to watch ... awsmachinetemplates.infrastructure.cluster.x-k8s.io is forbidden:
+   User "system:serviceaccount:cluster-autoscaler:cluster-autoscaler" cannot list resource
+   "awsmachinetemplates" in namespace "capi"
+   ```
+
+   Cause: ClusterRole `cluster-autoscaler-management` only granted `cluster.x-k8s.io`, not CAPA's `infrastructure.cluster.x-k8s.io` objects, so the autoscaler could not build a template node. Fixed by commit `85326c4`: read-only `get/list/watch` on `awsmachines`, `awsmachinetemplates`, `awsclusters`; applied on the live manager and autoscaler restarted. Verified with `kubectl auth can-i` and autoscaler logs showing node groups discovered and zero `forbidden` errors.
+
+2. **16:59 run (scale-out confirmed; dashboard and latency issues found).** Watcher timeline: HPA gateway `1->2` at 17:00:04, inventory `1->2` at 17:00:18, CA `TriggeredScaleUp` at 17:00:32, gateway node Ready 17:01:26, inventory node Ready 17:01:52, both pods Ready 17:02:00 and 17:02:22. The test was stopped around 17:03:32 (k6 4m16s), so no `watch.json` or k6 summary was written; the watcher scale-in log is incomplete. Gateway and inventory both had 2 VPS and 2 ready pods.
+
+   Prometheus at the peak (~800 requests/s, 2 gateway pods, 2 inventory pods):
+
+   - Gateway `/api/products` p50 58ms, p95 233ms, p99 308-350ms; during the single-pod warm-up p95 was ~420ms. Inventory `GetStock` p95 184ms.
+   - All ~145k inventory gRPC calls landed on one pod (`inventory-bccc7db49-2wcb5`); the second inventory pod received zero calls. Cause: gateway gRPC clients used the ClusterIP Service with gRPC's default `pick_first`, pinning each gateway pod's HTTP/2 connection to one inventory endpoint.
+   - EC2 5-minute node CPU peaked around 52% on the hot gateway and inventory nodes (2 vCPU = ~1.0 core), while RDS CPU peaked at 28.6% and manager/platform nodes stayed under 35%. The `1000m` pod CPU limit, not node or database capacity, was throttling the hot pods. `t3.micro` runs T3 Unlimited (credit balance 0), so there was no credit exhaustion; sustained extra CPU can add a small surplus-credit charge.
+
+   Follow-up changes in the same commit as this note:
+
+   - PromQL error-rate numerators use `or vector(0)`, so gateway 5xx, inventory gRPC and payments gRPC error rates render `0%` instead of `No samples` when no errors exist. Payments stays at 0 during a products-only load; the dashboard now says so instead of looking broken.
+   - Overview pods include summed container `requests` and `limits`. The dashboard labels HPA CPU as `HPA avg CPU` (it is the HPA average across pods), adds per-pod CPU/memory rows with percent of request/limit, and shows per-VPS node CPU/memory percentages. One pod views each VPS's CPU and memory; the HPA average is kept for scaling context.
+   - Gateway gRPC clients use `round_robin` with `grpc.dns_min_time_between_resolutions_ms: 2000` against new headless Services `inventory-headless` and `payments-headless` (AWS overlay env `INVENTORY_GRPC_URL` / `PAYMENTS_GRPC_URL`). Local env defaults are unchanged.
+   - AWS overlay pod CPU limits raised from `1000m` to `1500m` for gateway, inventory and payments; requests stay `500m` so the HPA still targets 60% (300m). One app pod per 2 vCPU `t3.micro` leaves headroom for this.
+
+   **Retest required:** the live gateway still runs the pre-change image and the cluster still has the old overlay until the new image builds and the overlay is applied. After deploy, rerun `aws-live-run.ps1 -SkipSmoke -SkipBrowser` and check: error-rate panels read 0% (not empty), gateway/inventory pods each show per-pod CPU/memory, inventory gRPC calls split across both inventory pods, node CPU rises above the old ~52% cap, and p95 improves from ~230ms at 800 req/s. If p95 is still too high after both replicas are balanced, options are a staged ramp (reach ~80-100 VUs first, wait for the ~2 min node join, then ramp to 160) or lowering `-PeakVus`; raising HPA max beyond 2 adds VPS cost and needs approval.
+
 ## Pass criteria
 
 | Gate | Pass |

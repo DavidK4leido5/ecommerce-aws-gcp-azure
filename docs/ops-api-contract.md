@@ -36,7 +36,9 @@ Snapshot of the workload cluster. Read from the Kubernetes API (in-cluster Servi
       "ready": true,
       "restarts": 0,
       "cpuMilli": 35,
-      "memoryMi": 95
+      "memoryMi": 95,
+      "requests": { "cpuMilli": 500, "memoryMi": 128 },
+      "limits": { "cpuMilli": 1500, "memoryMi": 512 }
     }
   ],
   "hpas": [
@@ -68,7 +70,7 @@ Snapshot of the workload cluster. Read from the Kubernetes API (in-cluster Servi
 ```
 
 - `nodes`: every Node. `pool` is `gateway|inventory|payments|platform` from label `ecommerce.microservice`, `control-plane` when `node-role.kubernetes.io/control-plane` is present, else `other`. `roles` includes `control-plane` for the CP. `instanceType` from `node.kubernetes.io/instance-type` (or `beta.kubernetes.io/instance-type`). `zone` from `topology.kubernetes.io/zone`. `usage` from metrics-server nodes, `null` when unavailable. `allocatable` in milli-CPU and MiB.
-- `pods`: pods in namespace `ecommerce` only. `service` is `gateway|inventory|payments` for the three app Deployments (label `app.kubernetes.io/component` or name prefix), `ingress` for the NGF data plane pod, else `other`. `component` is the `app.kubernetes.io/component` label (or `ingress`/`other`). `cpuMilli`/`memoryMi` from metrics-server pods, `null` when missing. `node` is `spec.nodeName` or `null`.
+- `pods`: pods in namespace `ecommerce` only. `requests` and `limits` are optional objects summing container resource requests/limits (`cpuMilli`, `memoryMi`); they are omitted when a pod declares no such resource. Public read endpoint: these are the workload's own resource settings, not cloud credentials. The dashboard divides per-pod `cpuMilli` by `requests.cpuMilli` and `memoryMi` by `limits.memoryMi ?? requests.memoryMi` to show each pod/VPS as a percentage. `service` is `gateway|inventory|payments` for the three app Deployments (label `app.kubernetes.io/component` or name prefix), `ingress` for the NGF data plane pod, else `other`. `component` is the `app.kubernetes.io/component` label (or `ingress`/`other`). `cpuMilli`/`memoryMi` from metrics-server pods, `null` when missing. `node` is `spec.nodeName` or `null`.
 - `hpas`: HPAs in `ecommerce`, with `currentReplicas`/`desiredReplicas` from status (fall back to 0), min/max from spec, target CPU utilization from first Resource metric, current CPU utilization from first current metric (or `null`).
 - `deployments`: Deployments in `ecommerce`; `desired` from `spec.replicas` (default 1), `ready`/`available`/`updated` from status or 0.
 - `events`: latest 30 Events in namespace `ecommerce`, newest first, time from `lastTimestamp`/`eventTime`/`series.lastObservedTime`; `object` as `kind/name` lower-case kind; `service` inferred from name when it starts with gateway/inventory/payments, else `null`.

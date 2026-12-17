@@ -4,7 +4,7 @@ import { NEVER, Observable, of, throwError } from 'rxjs';
 import { ClientGrpc } from '@nestjs/microservices';
 import { InventoryClient, InventoryGrpcService } from '../src/grpc/inventory.client';
 import { PaymentsClient, PaymentsGrpcService } from '../src/grpc/payments.client';
-import { RPC_TIMEOUT_MS, unaryCall } from '../src/grpc/rpc';
+import { GRPC_CHANNEL_OPTIONS, RPC_TIMEOUT_MS, unaryCall } from '../src/grpc/rpc';
 import { GRPC_INSUFFICIENT_STOCK, RESERVATION, SUCCEEDED_PAYMENT } from './fakes';
 
 function makeClientGrpc<T>(service: T, close = vi.fn()) {
@@ -109,6 +109,15 @@ describe('PaymentsClient', () => {
     ).rejects.toMatchObject({ code: 14 });
     payments.onModuleDestroy();
     expect(close).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('gRPC channel load balancing options', () => {
+  it('uses round_robin across resolved pod IPs and re-resolves DNS every 2s', () => {
+    expect(JSON.parse(GRPC_CHANNEL_OPTIONS['grpc.service_config'])).toEqual({
+      loadBalancingConfig: [{ round_robin: {} }],
+    });
+    expect(GRPC_CHANNEL_OPTIONS['grpc.dns_min_time_between_resolutions_ms']).toBe(2000);
   });
 });
 
