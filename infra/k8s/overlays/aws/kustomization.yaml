@@ -70,3 +70,53 @@ patches:
         value:
           name: CORS_ORIGINS
           value: https://davidk4leido5.github.io
+
+  # Node-autoscaling sizing (AWS only; local base keeps 100m requests and max 2/3 HPAs).
+  # Requests are what the scheduler and Cluster Autoscaler count. At 500m per pod and
+  # 60% CPU target, a k6 peak pushes gateway/inventory HPAs to want 6 pods each; those
+  # requests exceed the 3 workers' allocatable CPU, pods go Pending, Cluster Autoscaler
+  # increases a CAPI MachineDeployment, and CAPA creates another t3.small EC2 worker
+  # (bounds: gateway-md 1-2, inventory-md 1-3, payments-md 1-1).
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      namespace: ecommerce
+      name: gateway
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests/cpu
+        value: 500m
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      namespace: ecommerce
+      name: inventory
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests/cpu
+        value: 500m
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/limits/cpu
+        value: 1000m
+  - target:
+      group: autoscaling
+      version: v2
+      kind: HorizontalPodAutoscaler
+      namespace: ecommerce
+      name: gateway-hpa
+    patch: |-
+      - op: replace
+        path: /spec/maxReplicas
+        value: 6
+  - target:
+      group: autoscaling
+      version: v2
+      kind: HorizontalPodAutoscaler
+      namespace: ecommerce
+      name: inventory-hpa
+    patch: |-
+      - op: replace
+        path: /spec/maxReplicas
+        value: 6

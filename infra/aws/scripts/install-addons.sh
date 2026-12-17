@@ -7,9 +7,11 @@
 #   3. Gateway API CRDs v1.7.0
 #   4. NGINX Gateway Fabric chart 2.9.2 (NodePort 30080 for HTTP, externalTrafficPolicy Cluster)
 #   5. metrics-server chart 3.14.0 (--kubelet-insecure-tls so HPA works with kubeadm kubelets)
-#   6. Optional: Cluster Autoscaler (CAPI provider) with --with-cluster-autoscaler
+#   6. Cluster Autoscaler v1.35.3 (CAPI provider) on the MANAGER cluster, so EC2 worker
+#      nodes scale out when pods stay Pending and scale back in when nodes are unneeded.
+#      Opt out with --without-cluster-autoscaler (HPA-only pod scaling).
 #
-#   infra/aws/scripts/install-addons.sh [--with-cluster-autoscaler]
+#   infra/aws/scripts/install-addons.sh [--with-cluster-autoscaler|--without-cluster-autoscaler]
 #
 # Idempotent. Runs on the manager and targets the WORKLOAD kubeconfig
 # (infra/aws/generated/ecommerce-workload.kubeconfig); install-cluster-autoscaler.sh
@@ -18,11 +20,12 @@ set -euo pipefail
 # shellcheck source=lib.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
-WITH_AUTOSCALER=0
+WITH_AUTOSCALER=1
 for arg in "$@"; do
   case "${arg}" in
     --with-cluster-autoscaler) WITH_AUTOSCALER=1 ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    --without-cluster-autoscaler|--no-cluster-autoscaler) WITH_AUTOSCALER=0 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     *) die "unknown argument: ${arg}" ;;
   esac
 done
@@ -116,11 +119,11 @@ until kube_workload top nodes >/dev/null 2>&1; do
 done
 if kube_workload top nodes >/dev/null 2>&1; then kube_workload top nodes; fi
 
-# --- 6. Optional Cluster Autoscaler (CAPI provider) --------------------------------
+# --- 6. Cluster Autoscaler (CAPI provider) on the manager cluster ------------------
 if [ "${WITH_AUTOSCALER}" -eq 1 ]; then
   bash "${REPO_ROOT}/infra/aws/scripts/install-cluster-autoscaler.sh"
 else
-  log "Cluster Autoscaler not installed (optional). Re-run with --with-cluster-autoscaler or run install-cluster-autoscaler.sh."
+  log "Cluster Autoscaler skipped (--without-cluster-autoscaler); EC2 worker node autoscaling is disabled."
 fi
 
 log "add-ons ready:"
@@ -129,4 +132,7 @@ log "  AWS CCM              : v1.35.3 (ClusterResourceSet crs-ccm)"
 log "  Gateway API          : ${GATEWAY_API_VERSION}"
 log "  NGINX Gateway Fabric : ${NGF_CHART_VERSION} (NodePort 30080, NGF_NAMESPACE=${NGF_NAMESPACE})"
 log "  metrics-server       : chart ${METRICS_SERVER_CHART_VERSION}"
+if [ "${WITH_AUTOSCALER}" -eq 1 ]; then
+  log "  Cluster Autoscaler   : v1.35.3 on the manager cluster (MachineDeployments gateway-md 1-2, inventory-md 1-3, payments-md 1-1)"
+fi
 log "Next: infra/aws/scripts/init-rds.sh"

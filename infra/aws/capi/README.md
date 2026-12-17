@@ -34,7 +34,7 @@ Manager EC2 (K3s v1.36.8+k3s1, arm64, Elastic IP) ------------------------------
   - K3s API on 127.0.0.1:6444
   - CAPI v1.15.0 + CAPA v2.13.1 controllers (namespaces capi-system, capa-system, ...)
   - CAPI objects in namespace "capi": Cluster/AWSCluster/KCP/MachineDeployments
-  - Optional Cluster Autoscaler (namespace cluster-autoscaler)
+  - Cluster Autoscaler (CAPI provider; installed by default, namespace cluster-autoscaler)
              |                                 ^
              | EC2 RunInstances + internal ELB | kubectl + clusterctl (workload kubeconfig)
              v                                 |
@@ -46,7 +46,7 @@ Workload cluster "ecommerce-workload" (K8s v1.35.7, kubeadm on CAPA Ubuntu 24.04
   (t3.small is x86_64 and Free Tier eligible; CAPA publishes Ubuntu 24.04 AMIs for x86_64 only. No swap: kubelet uses failSwapOn=true.)
   - add-ons: Calico v3.33.1 CNI, AWS CCM v1.35.3 (CRS), Gateway API v1.7.0,
              NGF 2.9.2 (HTTP NodePort 30080, no TLS on the Gateway),
-             metrics-server chart 3.14.0, optional Cluster Autoscaler v1.35.3
+             metrics-server chart 3.14.0, Cluster Autoscaler v1.35.3 (open-source, on the manager)
   - namespace ecommerce: gateway/inventory/payments Deployments + HPAs + migration Jobs + Gateway/HTTPRoute
              |
              v  TLS sslmode=no-verify (5432, from workload SG)
@@ -84,7 +84,7 @@ Encrypt certificate; HAProxy proxies plain HTTP to NGF on the workload nodes.
 | NGINX Gateway Fabric | chart **2.9.2** | Same version as the local stack. Data-plane Service forced to NodePort 30080 with `externalTrafficPolicy: Cluster`; Gateway stays HTTP-only behind HAProxy :443. |
 | API TLS / ACME | **certbot** (Ubuntu package) + Let's Encrypt | Manager bootstrap owns issuance/renewal; HAProxy :443 serves the LE certificate for `API_HOSTNAME`; :80 serves ACME HTTP-01 and redirects to HTTPS. Owned by Terraform/cloud-init, not by these scripts. |
 | metrics-server | chart **3.14.0** | Same version as local; `--kubelet-insecure-tls` because kubeadm kubelet serving certs are self-signed (HPA needs metrics). |
-| Cluster Autoscaler (optional) | **v1.35.3** | Matches workload K8s 1.35; CAPI cloud provider is built into the official image. Opt-in via `install-addons.sh --with-cluster-autoscaler`. |
+| Cluster Autoscaler | **v1.35.3** | Open-source `kubernetes/autoscaler` (Apache-2.0, not an AWS-managed service), run on the manager; scales CAPI MachineDeployments between 3 and 6 `t3.small` workers. Installed by default via `install-addons.sh`; opt out with `--without-cluster-autoscaler`. |
 
 ## Why AWS CCM / providerID is required
 
@@ -231,7 +231,8 @@ bash infra/aws/capi/render-cluster.sh        # optional if step 2 auto-renders
 bash infra/aws/scripts/apply-cluster.sh
 
 # 3. Install workload add-ons: Calico, wait for CCM + Ready nodes, Gateway API CRDs,
-#    NGF 2.9.2 (NodePort 30080), metrics-server. Optional: --with-cluster-autoscaler.
+#    NGF 2.9.2 (NodePort 30080), metrics-server, and Cluster Autoscaler on the manager
+#    (opt out with --without-cluster-autoscaler).
 bash infra/aws/scripts/install-addons.sh
 
 # 4. Create RDS databases/users and the ecommerce DB Secrets on the workload cluster.
@@ -242,8 +243,7 @@ bash infra/aws/scripts/init-rds.sh
 bash infra/aws/scripts/deploy-app.sh
 ```
 
-Optional step: `bash infra/aws/scripts/install-cluster-autoscaler.sh` (or pass
-`--with-cluster-autoscaler` to step 3). Requires the workload kubeconfig from step 2.
+Cluster Autoscaler is installed by default in step 3 (open-source `kubernetes/autoscaler` on the manager; opt out with `--without-cluster-autoscaler`). To reinstall it or refresh its workload-kubeconfig Secret after rotating the kubeconfig, run `bash infra/aws/scripts/install-cluster-autoscaler.sh`. Requires the workload kubeconfig from step 2. The AWS overlay requests 500m CPU and HPA max 6 for gateway/inventory so heavy load makes pods Pending and triggers EC2 worker scale-out (3-6 `t3.small` workers); node scale-out has not yet been exercised live.
 
 ### What each step does and what to expect
 
@@ -469,7 +469,7 @@ run.
 * **Not validated live (requires AWS)**: actual EC2 provisioning, CAPA AMI lookup in
   ap-southeast-1, IAM bootstrap, RDS connectivity, HAProxy sync against real Machines,
   Let's Encrypt issuance/renewal over public :80/:443, NGF/Calico/CCM readiness, GHCR
-  visibility, and the autoscaler.
+  visibility, and Cluster Autoscaler EC2 scale-out.
 
 ## Known limitations and open questions
 
@@ -511,11 +511,14 @@ run.
    objects because CAPA v2.13.1 implements the v1beta1 contract. Before upgrading CAPI
    to v1.16, move to a CAPA release implementing the v1beta2 contract and switch the
    Cluster/KCP/MachineDeployment/KubeadmConfigTemplate manifests to v1beta2.
-7. **Cluster Autoscaler** is optional and untested live. It scales MachineDeployments
-   only (HPA scales pods first); with 3 t3.small nodes the default 100m CPU requests
-   often fit without new nodes, so scale-up may not trigger unless the cluster is busy.
+7. **Cluster Autoscaler** is installed by default (open-source, on the manager) but has
+   not yet been exercised live end to end. It scales MachineDeployments only after
+   HPA-scaled pods stay Pending; the AWS overlay uses 500m CPU requests and HPA max 6
+   for gateway/inventory, and the MachineDeployment bounds allow 3-6 `t3.small` workers,
+   so a heavier k6 run (docs/aws-deployment.md section 8) should trigger EC2 scale-out.
    `--node-group-auto-discovery=clusterapi:namespace=capi,clusterName=ecommerce-workload`
-   and the MD min/max annotations are already in the manifests.
+   and the MD min/max annotations are already in the manifests. Opt out with
+   `--without-cluster-autoscaler` (HPA-only pod scaling).
 8. **HAProxy sync timing**: backends update every 10s from CAPI Machines' InternalIPs.
    Right after machines appear, `:6443` and `:443` may briefly return 503 until the sync
    tick runs (`sudo systemctl start haproxy-sync.service` forces a refresh).
@@ -542,14 +545,14 @@ infra/aws/scripts/
   lib.sh                         env loading, logging, wait helpers
   install-capi-tools.sh          clusterctl v1.15.0 + clusterawsadm v2.13.1, IAM bootstrap, clusterctl init
   apply-cluster.sh               apply manifests + wait for workload kubeconfig
-  install-addons.sh              Calico, CCM/nodes wait, Gateway API, NGF, metrics-server, optional CA
-  install-cluster-autoscaler.sh  optional Cluster Autoscaler on the manager
+  install-addons.sh              Calico, CCM/nodes wait, Gateway API, NGF, metrics-server, CA (default; opt-out flag)
+  install-cluster-autoscaler.sh  Cluster Autoscaler on the manager (installed by default; standalone reinstall)
   init-rds.sh                    RDS DBs/users + ecommerce DB Secrets
   deploy-app.sh                  AWS overlay deploy, migrations, direct-HTTPS API verification
 infra/aws/addons/
   ngf-values.yaml                NGF 2.9.2 Helm values (NodePort 30080, externalTrafficPolicy Cluster)
   metrics-server-values.yaml     metrics-server chart 3.14.0 args (--kubelet-insecure-tls)
-  cluster-autoscaler.yaml        optional Autoscaler (CAPI provider) on the manager cluster
+  cluster-autoscaler.yaml        Cluster Autoscaler (CAPI provider) on the manager cluster
 infra/k8s/overlays/aws/
   kustomization.yaml             AWS overlay over ../../base (GHCR images, CORS, Always pull)
 infra/aws/generated/             gitignored: aws-outputs.env, kubeconfigs, RDS app creds, addon cache

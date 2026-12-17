@@ -2,7 +2,7 @@
 
 A self-hosted ecommerce microservices showcase. The demo storefront brand is **Northstar Supply**. The repository targets both local Docker Desktop Kubernetes and AWS, with a GitHub Pages storefront, a self-hosted EC2/K3s + CAPI/CAPA workload cluster, and Amazon RDS PostgreSQL.
 
-Three NestJS microservices talk over gRPC, run behind Gateway API + NGINX Gateway Fabric, store data in Postgres (one database per service), autoscale pods with HPA, and expose a Prometheus/Grafana dashboard built for a load-testing demo. The local phase is live-verified; the AWS phase is implemented as Terraform, CAPI/CAPA manifests, bootstrap scripts, and GitHub Actions, and is run step by step by you via [docs/aws-deployment.md](docs/aws-deployment.md).
+Three NestJS microservices talk over gRPC, run behind Gateway API + NGINX Gateway Fabric, store data in Postgres (one database per service), autoscale pods with HPA (and, on AWS, add/remove EC2 workers with CAPI/CAPA and the open-source Cluster Autoscaler), and expose a Prometheus/Grafana dashboard built for a load-testing demo. The local phase is live-verified; the AWS phase is implemented as Terraform, CAPI/CAPA manifests, bootstrap scripts, and GitHub Actions, and is run step by step by you via [docs/aws-deployment.md](docs/aws-deployment.md).
 
 ## Stack
 
@@ -12,7 +12,7 @@ Three NestJS microservices talk over gRPC, run behind Gateway API + NGINX Gatewa
 | Data | PostgreSQL 17 in-cluster, Drizzle ORM + migrations, one DB per service |
 | Orchestration | Docker Desktop Kubernetes (single node, `docker-desktop` context) |
 | Ingress | Gateway API v1.7.0 + NGINX Gateway Fabric 2.9.2 |
-| Scaling | HPA (CPU) with metrics-server |
+| Scaling | Local: HPA (CPU) with metrics-server. AWS: HPA for pods plus the open-source Cluster Autoscaler scaling CAPI MachineDeployments (EC2 workers, 3-6 `t3.small`) |
 | Observability | kube-prometheus-stack (Prometheus + Grafana), provisioned dashboard, PodMonitor |
 | Load test | k6 |
 | Package manager | pnpm workspace (apps + packages) |
@@ -52,8 +52,8 @@ The AWS path is implemented in this repo and run with CLI + Terraform, not the c
 - **Images:** `.github/workflows/images.yml` builds and pushes `ghcr.io/davidk4leido5/ecommerce-{gateway,inventory,payments}:latest` to GHCR (make the packages public, or provide a `read:packages` token).
 - **Infrastructure:** `infra/aws/terraform` creates the VPC, manager EC2/K3s, self-hosted HTTPS on the manager (HAProxy + Let's Encrypt/certbot, no CloudFront), RDS PostgreSQL, IAM, and optional AWS Budget. CAPA creates the workload cluster's EC2 instances plus one internal classic ELB for its kubeadm API server (required by CAPA; the public entry point remains the manager HAProxy on :443). `infra/aws/capi` + `infra/aws/scripts` create the CAPI/CAPA workload cluster, add-ons, RDS databases/users, and deploy the app. `infra/k8s/overlays/aws` is the AWS Kustomize overlay.
 - **Lifecycle:** `bash infra/aws/scripts/aws-down.sh` tears down the workload cluster, CAPA CloudFormation stack, and Terraform baseline to stop all charges; `bash infra/aws/scripts/aws-up.sh` recreates everything, redeploys the app, and updates the Pages `API_BASE_URL`. Both are resume-friendly and prompt before destructive or billable actions.
-- **Cost:** roughly USD 150-155/month on demand in `ap-southeast-1` for the full stack (manager `t4g.small` arm64 plus four workload `t3.small` x86_64 instances, one internal classic ELB for the API server, EBS, RDS `db.t4g.micro`, public IPv4). All EC2 instance types are Free Tier eligible, so the defaults work on a new AWS Free plan account. CAPA's Ubuntu 24.04 AMIs are x86_64 only, which is why the workload nodes use `t3.small` while the manager uses `t4g.small` on Canonical Ubuntu. The optional `$100` AWS Budget is an alert only, not a hard cap; tear down when idle.
-- **Validation:** the AWS assets are statically validated (Terraform `fmt`/`validate`/mocked `test`, cloud-init and HAProxy container tests, kubeconform, Kustomize, ShellCheck, bash syntax) and were exercised end to end in a live AWS account on 2026-12-17: Terraform apply, manager bootstrap with Let's Encrypt TLS, CAPI/CAPA workload cluster (internal classic ELB, 1 control plane + 3 workers), add-ons, RDS databases/users, app deployment, GitHub Pages storefront loading products from the self-hosted API in a headless browser, and an API checkout with a paid order. The `aws-down.sh` lifecycle script was run live on 2026-12-17 and the account verified clean (no EC2/EBS/EIP/RDS/ELB/CloudFormation/VPC/budget left); `aws-up.sh` remains mock-tested only, not yet exercised live end to end.
+- **Cost:** roughly USD 150-155/month on demand in `ap-southeast-1` for the full stack (manager `t4g.small` arm64 plus four workload `t3.small` x86_64 instances, one internal classic ELB for the API server, EBS, RDS `db.t4g.micro`, public IPv4). The three baseline worker nodes plus manager, control plane, ELB, EBS, RDS and public IPv4 make up that figure. Cluster Autoscaler can add up to three more `t3.small` workers while the cluster is loaded (3 to 6 workers total): each extra worker is roughly USD 22/month on demand while it exists (EC2 plus its 20 GB EBS volume and public IPv4) and is removed again after demand drops. All EC2 instance types are Free Tier eligible, so the defaults work on a new AWS Free plan account. CAPA's Ubuntu 24.04 AMIs are x86_64 only, which is why the workload nodes use `t3.small` while the manager uses `t4g.small` on Canonical Ubuntu. The optional `$100` AWS Budget is an alert only, not a hard cap; tear down when idle.
+- **Validation:** the AWS assets are statically validated (Terraform `fmt`/`validate`/mocked `test`, cloud-init and HAProxy container tests, kubeconform, Kustomize, ShellCheck, bash syntax) and were exercised end to end in a live AWS account on 2026-12-17: Terraform apply, manager bootstrap with Let's Encrypt TLS, CAPI/CAPA workload cluster (internal classic ELB, 1 control plane + 3 workers), add-ons, RDS databases/users, app deployment, GitHub Pages storefront loading products from the self-hosted API in a headless browser, and an API checkout with a paid order. The `aws-down.sh` lifecycle script was run live on 2026-12-17 and the account verified clean (no EC2/EBS/EIP/RDS/ELB/CloudFormation/VPC/budget left); `aws-up.sh` and the default-on Cluster Autoscaler EC2 scale-out path are statically validated/mock-tested only, not yet exercised live end to end.
 
 ## Prerequisites
 
@@ -115,6 +115,8 @@ kubectl -n ecommerce get hpa
 kubectl -n ecommerce get pods -o wide
 kubectl -n ecommerce get events --sort-by=.lastTimestamp | Select-Object -Last 20
 ```
+
+On AWS, the same HPA flow can also add EC2 workers. Cluster Autoscaler is installed by default on the manager, the AWS overlay raises gateway/inventory CPU requests to 500m and HPA maxima to 6, and MachineDeployments allow 3-6 `t3.small` workers (`gateway-md` 1-2, `inventory-md` 1-3, `payments-md` 1-1). When a heavier k6 run (see the node-scale test in [docs/aws-deployment.md](docs/aws-deployment.md)) leaves pods `Pending`, Cluster Autoscaler increases a MachineDeployment's replica count and CAPA launches another EC2 worker; when the load stops, unneeded workers are removed after about 2 minutes. This AWS node-scale path is wired in and statically validated but has not yet been exercised live.
 
 The Grafana dashboard shows gateway request rate, error rate and p95 latency, inventory/payments gRPC rates and latency, checkout outcomes, HPA current/desired/max replicas, pod count, pod CPU, pending pods, node count, node CPU, and pod CPU vs requests.
 
@@ -183,7 +185,7 @@ infra/
   aws/terraform/              AWS VPC, manager EC2/K3s + HAProxy/certbot TLS, RDS, IAM, budget, HAProxy sync
   aws/capi/                   CAPI/CAPA workload cluster templates, add-ons, version notes
   aws/scripts/                CAPI bootstrap, RDS init, app deployment, and aws-down.sh/aws-up.sh lifecycle scripts
-  aws/addons/                 NGF/metrics-server values and optional Cluster Autoscaler
+  aws/addons/                 NGF/metrics-server values and Cluster Autoscaler (CAPI provider, installed by default)
 scripts/
   build-pages.mjs            GitHub Pages artifact builder (copies storefront, writes config.js)
 docs/
@@ -210,7 +212,7 @@ Checkout responses: `201` paid order, `200` idempotent replay, `400` validation/
 
 - Payments default to the deterministic `mock` provider so the demo and load tests need no external keys. A Stripe test-mode adapter (`PAYMENTS_PROVIDER=stripe`, `STRIPE_SECRET_KEY`) is implemented but not live-tested in this phase.
 - No auth/login, single currency (USD), no refunds, and no email receipts. If stock confirmation fails after a successful payment, the order is marked failed and the failure is logged (no automatic refund in v1).
-- Local Kubernetes is a single Docker Desktop node. HPA pod autoscaling is real and tested here. AWS adds a self-hosted CAPI/CAPA workload cluster, RDS PostgreSQL, and an optional Cluster Autoscaler; see [docs/aws-deployment.md](docs/aws-deployment.md).
+- Local Kubernetes is a single Docker Desktop node. HPA pod autoscaling is real and tested here. AWS adds a self-hosted CAPI/CAPA workload cluster, RDS PostgreSQL, and the open-source Cluster Autoscaler (installed by default on the manager) so EC2 worker nodes can scale out when pods go `Pending`; node scale-out still needs its first live verification. See [docs/aws-deployment.md](docs/aws-deployment.md).
 - NGF uses an `UpstreamSettingsPolicy` for the gateway Service (`maxFails: 0` passive health check plus upstream keepalive), and the gateway Node HTTP server timeouts are aligned with it. This prevents a transient upstream reset from marking every gateway endpoint unavailable under load; see `infra/k8s/base/upstream-settings-policy.yaml` and the load notes in [docs/qa-report.md](docs/qa-report.md).
 - The Grafana gateway 5xx panel reflects errors emitted by the gateway itself. Edge-level 502s generated by NGF when no upstream is reachable are visible in NGF logs and k6 client metrics, not in gateway `/metrics`.
 - The Prometheus/Grafana stack is trimmed for Docker Desktop (12h retention, emptyDir, Alertmanager disabled, local admin/admin credentials). It is a demo setup, not production monitoring.

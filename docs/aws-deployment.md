@@ -46,7 +46,7 @@ Workload cluster ecommerce-workload (Kubernetes v1.35.7, CAPA Ubuntu 24.04 x86_6
    - internal classic ELB 'ecommerce-workload-apiserver' (:6443, internal scheme, workload SG)
    (CAPA publishes Ubuntu 24.04 AMIs for x86_64 only, so workload nodes use x86_64 t3.small.)
    - Calico CNI, AWS CCM (ClusterResourceSet), Gateway API v1.7.0,
-     NGINX Gateway Fabric 2.9.2, metrics-server, optional Cluster Autoscaler
+     NGINX Gateway Fabric 2.9.2, metrics-server, Cluster Autoscaler v1.35.3 (open-source, on the manager)
    - namespace ecommerce: Deployments, HPAs, migration Jobs, Gateway + HTTPRoute
    |  TLS (sslmode=no-verify), TCP 5432 from the workload security group
    v
@@ -312,20 +312,38 @@ bash infra/aws/scripts/deploy-app.sh
 - **preflight:** tools present; K3s `v1.34-v1.37`; `API_BASE_URL`/`API_HOSTNAME` consistent; DNS resolves to the manager EIP; HAProxy `:443` serves a trusted Let's Encrypt certificate (any HTTP code, 502/503 expected before the workload cluster); `:80` redirects to HTTPS; ACME probe returns 404; RDS TCP reachable; a CAPA Ubuntu 24.04 AMI exists for Kubernetes `v1.35.7` (currently `capa-ami-ubuntu-24.04-v1.35.7-...`).
 - **Step 1:** `clusterctl` and `clusterawsadm` install (version comparison strips a leading `v` because clusterawsadm prints `2.13.1` while clusterctl prints `v1.15.0`); `clusterawsadm` creates CloudFormation stack `cluster-api-provider-aws-sigs-k8s-io` (a few minutes); `clusterctl init` installs cert-manager, CAPI, kubeadm providers, and CAPA; four controller Deployments become Ready. If GitHub rate-limits downloads, set `GITHUB_TOKEN` and re-run.
 - **Step 2:** CAPA creates an internal classic ELB `ecommerce-workload-apiserver` plus 1 control-plane and 3 worker EC2 instances (all `t3.small` x86_64, public IPs, workload security group, 20 GB gp3 root volumes, no swap). `apply-cluster.sh` waits for the kubeconfig secret and writes `infra/aws/generated/ecommerce-workload.kubeconfig`. Expect Nodes `NotReady` until Calico in step 3.
-- **Step 3:** Calico becomes Ready; AWS CCM (applied by ClusterResourceSet) sets providerIDs and removes the uninitialized taint; all Nodes become `Ready`; NGF and metrics-server are installed; `kubectl top nodes` works.
+- **Step 3:** Calico becomes Ready; AWS CCM (applied by ClusterResourceSet) sets providerIDs and removes the uninitialized taint; all Nodes become `Ready`; NGF and metrics-server are installed; `kubectl top nodes` works; Cluster Autoscaler is installed on the manager cluster (`KUBECONFIG="$HOME/.kube/config" kubectl -n cluster-autoscaler get pods`).
 - **Step 4:** `init-rds.sh` connects to RDS with the `psql` client and the Secrets Manager master credentials, creates `gateway_db`, `inventory_db`, `payments_db`, users `gateway_app`, `inventory_app`, `payments_app`, stores generated app passwords in `infra/aws/generated/rds-app-credentials.env` (chmod 600), and creates Secrets in namespace `ecommerce`. Never commit that file.
 - **Step 5:** migration Jobs complete, Deployments roll out, HPAs and Gateway/NGF data plane appear, and the direct API answers on `https://$apiHost/healthz` (200).
 
-### Optional: Cluster Autoscaler
+### Node autoscaling: Cluster Autoscaler (installed by default)
 
-HPA scales pods; Cluster Autoscaler scales CAPI MachineDeployments. After the app works:
+HPA scales pods; Cluster Autoscaler scales CAPI MachineDeployments (adds/removes EC2 workers). It is the open-source Kubernetes Cluster Autoscaler (`kubernetes/autoscaler`, Apache-2.0, image `registry.k8s.io/autoscaling/cluster-autoscaler:v1.35.3`), self-hosted on the manager K3s cluster in namespace `cluster-autoscaler`; it is not an AWS-managed autoscaling service. `install-addons.sh` and `aws-up.sh` install it by default. Opt out with `--without-cluster-autoscaler` for HPA-only pod scaling.
+
+How the AWS stack is wired for EC2 scale-out:
+
+- `infra/k8s/overlays/aws` raises `gateway`/`inventory` CPU requests to `500m` and limits to `1000m`, and their HPA `maxReplicas` to `6` at the same 60% CPU target; `payments` stays at 1 pod. Locally the base requests stay `100m` with HPA max 2/3.
+- MachineDeployment autoscaler bounds (from the annotations in `infra/aws/capi/templates/cluster.yaml.tpl`): `gateway-md` 1-2, `inventory-md` 1-3, `payments-md` 1-1, so workers range from 3 to 6 `t3.small` instances.
+- When load pushes the HPAs to want more pods than the current workers can fit by CPU requests, new pods stay `Pending`; Cluster Autoscaler raises a MachineDeployment's replica count, CAPA launches another EC2 worker, and the pending pods schedule once it joins and the AWS CCM sets its providerID.
+- When load stops, the HPAs return to 1 replica and Cluster Autoscaler removes unneeded workers after about 2 minutes (`--scale-down-delay-after-add=2m`, `--scale-down-unneeded-time=2m`, `--scale-down-unready-time=2m`, `--skip-nodes-with-local-storage=false` in `infra/aws/addons/cluster-autoscaler.yaml`; upstream defaults are 10-20 minutes, so these are demo-tuned).
+- Cost note: up to 3 extra `t3.small` workers exist only while scaled out (about USD 22/month each on demand, EC2 plus EBS and public IPv4, if left running).
+
+Watch (on the manager). The Deployments/HPAs live on the **workload** cluster; CAPI MachineDeployments and Cluster Autoscaler itself live on the **manager** cluster:
+
+```bash
+# Workload cluster:
+kubectl --kubeconfig ~/ecommerce-aws-gcp-azure/infra/aws/generated/ecommerce-workload.kubeconfig -n ecommerce get hpa,pods
+
+# Manager cluster (default K3s kubeconfig):
+KUBECONFIG="$HOME/.kube/config" kubectl -n capi get machinedeployments,machines
+KUBECONFIG="$HOME/.kube/config" kubectl -n cluster-autoscaler logs deploy/cluster-autoscaler --tail=50
+```
+
+The node-scale path has not yet been exercised live end to end. To reinstall or refresh the autoscaler Secret after rotating the workload kubeconfig:
 
 ```bash
 bash infra/aws/scripts/install-cluster-autoscaler.sh
-# or rerun install-addons with: bash infra/aws/scripts/install-addons.sh --with-cluster-autoscaler
 ```
-
-This is optional and not live-tested; with small pods and three t3.small workers, scale-up may not trigger unless the cluster is genuinely full. See the CAPI README for details.
 
 ## 6. Phase 3: make GHCR images pullable
 
@@ -433,7 +451,18 @@ cd ../../..
 powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -BaseUrl "$API" -CheckoutRate 0
 ```
 
-Watch `kubectl -n ecommerce get hpa,pods` on the manager; expect gateway 1 -> 2 and inventory up to 3, then a return to 1/1.
+Watch `kubectl -n ecommerce get hpa,pods` on the manager. On the local stack expect gateway 1 -> 2 and inventory up to 3, then a return to 1/1. On AWS the overlay uses higher requests (500m) and HPA maxima (6), so the same run starts pod scale-out; for EC2 worker scaling run the heavier node-scale profile below.
+
+Node (EC2) scale-out load test from your laptop (AWS only; no checkout traffic, so stock is untouched):
+
+```bash
+cd infra/aws/terraform
+API=$(terraform output -raw api_base_url)
+cd ../../..
+powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -BaseUrl "$API" -Mode products -PeakVus 160 -ThinkTimeMs 50 -CheckoutRate 0
+```
+
+While it runs, watch on the manager (workload commands use the workload kubeconfig; CAPI/autoscaler commands use the manager's default kubeconfig, as shown in section 5). Intended sequence: HPAs climb toward 6/6, extra pods go `Pending`, a MachineDeployment replica increases, a new `t3.small` EC2 joins (3 -> 4/5/6 workers), and the Pending pods become Running. After the run ends, HPAs return to 1/1 and Cluster Autoscaler terminates the extra worker(s) after roughly 2 unneeded minutes. If no pod goes Pending, the load was not high enough to push the HPAs to their maximum: raise `-PeakVus` (for example 240) or lower `-ThinkTimeMs` and repeat. This is a stress profile, so k6 may report elevated latency or some failed requests while new workers join; that is expected for this run. The node-scale path has not yet been verified live; expect to tune `PeakVus`/requests once against the real cluster.
 
 ## 9. One-command lifecycle: `aws-down.sh` and `aws-up.sh`
 
@@ -478,7 +507,7 @@ Useful options:
 - `bash infra/aws/scripts/aws-up.sh --resume --yes`: continue after a failure from the step after the last completed one. The script prints this exact command with the failed step and log path.
 - `bash infra/aws/scripts/aws-up.sh --from deploy-app --yes`: re-run one step (for example `pages` after changing only the API URL, or `deploy-app` after rebuilding images).
 - `--skip-pages`: skip the GitHub variable/workflow step (for example if `gh` is not logged in). Set `API_BASE_URL` manually later.
-- `--with-cluster-autoscaler`: pass the optional Cluster Autoscaler flag to `install-addons`.
+- `--without-cluster-autoscaler`: skip the default Cluster Autoscaler install (HPA-only pod scaling, no EC2 worker scale-out). `--with-cluster-autoscaler` is still accepted for compatibility.
 - `--allow-no-budget`: allow starting without an email/budget guard (not recommended; Let's Encrypt still needs a contact email).
 - Private GHCR packages: `export GHCR_TOKEN='<PAT with read:packages>'` (and optionally `GHCR_USERNAME`) before `aws-up.sh`.
 
@@ -585,7 +614,7 @@ Stopping EC2 instances is **not** a full pause: stopped instances still bill EBS
 - No CDN, WAF, or caching in front of the API. Let's Encrypt certificates renew via `certbot.timer`; there is no expiry monitoring, so check `openssl x509 ... -enddate` or `sudo certbot certificates` occasionally. A custom domain is more durable than the default `sslip.io` hostname (which depends on a third-party wildcard DNS service and the manager EIP).
 - CAPA v2.13.1 uses the CAPI v1beta1 provider contract. CAPI v1.15 still serves those APIs, but CAPI v1.16 removes them; upgrade CAPA and move manifests to v1beta2 before upgrading CAPI.
 - No Prometheus/Grafana stack is installed on AWS in this phase; the local observability stack remains in `infra/observability`. App `/metrics` endpoints are available if you add scraping later.
-- Cluster Autoscaler is optional and not live-tested. HPA (pods) works with metrics-server.
+- Cluster Autoscaler is installed by default (open-source `kubernetes/autoscaler` on the manager, not an AWS-managed service) and scales CAPI MachineDeployments between 3 and 6 `t3.small` workers; the node-scale path, including CAPA adding/terminating EC2 workers from pending pods, has not yet been exercised live end to end, while HPA pod scaling works with metrics-server (verified on the local stack; idle HPA targets verified on AWS).
 - GHCR packages must be public or pulled with a token. CloudFront is not used. The AWS workload does not use EBS PVCs; RDS is external. If you add stateful workloads, install the AWS EBS CSI driver.
 - The local Terraform state contains resource metadata and the RDS secret ARN, not the RDS password. Protect it and consider an S3 backend for teams.
-- `aws-down.sh` and all AWS assets were exercised end to end against a live AWS account on 2026-12-17 (teardown verified clean); `aws-up.sh` is validated statically and with mocks, not yet exercised live; iterate on any live-only detail.
+- `aws-down.sh` and all AWS assets were exercised end to end against a live AWS account on 2026-12-17 (teardown verified clean); `aws-up.sh` and the Cluster Autoscaler node scale-out path are validated statically / with mocks, not yet exercised live; iterate on any live-only detail.

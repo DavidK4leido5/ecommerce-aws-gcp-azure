@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# OPTIONAL: install Cluster Autoscaler (CAPI provider) on the MANAGER K3s cluster.
+# Install Cluster Autoscaler (CAPI provider) on the MANAGER K3s cluster for EC2 node autoscaling.
 #
 #   infra/aws/scripts/install-cluster-autoscaler.sh
 #
+# Installed by default from install-addons.sh (unless --without-cluster-autoscaler);
+# run this standalone to reinstall or refresh the Secret after rotating the kubeconfig.
 # The autoscaler runs in the manager cluster and scales the CAPI MachineDeployments in
 # namespace capi (gateway-md 1-2, inventory-md 1-3, payments-md 1-1) using the workload
-# kubeconfig mounted from Secret 'workload-kubeconfig'. Its image v1.35.3 matches the
-# workload Kubernetes v1.35.x. See infra/aws/addons/cluster-autoscaler.yaml for details.
+# kubeconfig mounted from Secret 'workload-kubeconfig'. Image v1.35.3 is the open-source
+# Kubernetes Cluster Autoscaler (kubernetes/autoscaler, Apache-2.0), not an AWS-managed
+# service; it creates/terminates EC2 workers through CAPA. See
+# infra/aws/addons/cluster-autoscaler.yaml for details.
 #
-# Idempotent. Run after install-addons.sh and after apply-cluster.sh wrote the
-# workload kubeconfig. Re-run after rotating the workload kubeconfig to refresh the Secret.
+# Idempotent. Run after install-addons.sh / apply-cluster.sh wrote the workload kubeconfig.
 set -euo pipefail
 # shellcheck source=lib.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"

@@ -10,7 +10,7 @@ The full run order and design rationale live in `infra/aws/capi/README.md`.
 | Gateway API CRDs | v1.7.0 | Downloaded from the pinned Gateway API release (sha256 checked), `standard-install.yaml`, applied before NGF. |
 | NGINX Gateway Fabric | chart 2.9.2 | `helm upgrade --install ngf oci://ghcr.io/nginx/charts/nginx-gateway-fabric --version 2.9.2 -n nginx-gateway --create-namespace -f infra/aws/addons/ngf-values.yaml` against the workload kubeconfig. |
 | metrics-server | chart 3.14.0 | Helm chart in `kube-system` with `infra/aws/addons/metrics-server-values.yaml` (`args: [--kubelet-insecure-tls]`; kubeadm kubelet serving certs are self-signed). Exposes `metrics.k8s.io` for HPAs and `kubectl top`. |
-| Cluster Autoscaler (optional) | v1.35.3 | `install-addons.sh --with-cluster-autoscaler` or `install-cluster-autoscaler.sh`. Runs on the **manager** cluster (namespace `cluster-autoscaler`) with the CAPI cloud provider; scales MachineDeployments in `capi`. |
+| Cluster Autoscaler | v1.35.3 | Installed **by default** by `install-addons.sh` -> `install-cluster-autoscaler.sh` (opt out with `--without-cluster-autoscaler`). Open-source `kubernetes/autoscaler` (Apache-2.0) running on the **manager** cluster (namespace `cluster-autoscaler`) with the CAPI cloud provider; scales MachineDeployments in `capi` so CAPA adds/removes EC2 workers. |
 
 ## NGF NodePort pinning (`ngf-values.yaml`)
 
@@ -53,6 +53,13 @@ The API is **self-hosted HTTPS directly on the manager** (no CDN):
   `--clusterapi-cloud-config-authoritative` (use in-cluster SA for the management
   cluster), `--node-group-auto-discovery=clusterapi:namespace=capi,clusterName=ecommerce-workload`,
   `--leader-elect=false`, `--v=2`.
+* Fast demo scale-down: `--scale-down-delay-after-add=2m`, `--scale-down-unneeded-time=2m`,
+  `--scale-down-unready-time=2m`, `--skip-nodes-with-local-storage=false` (upstream
+  defaults are 10-20 minutes; production clusters usually keep them longer).
+* Open source, not an AWS-managed service: image
+  `registry.k8s.io/autoscaling/cluster-autoscaler:v1.35.3` from `kubernetes/autoscaler`
+  (Apache-2.0). It calls the self-hosted CAPI/CAPA controllers, which call EC2 APIs to
+  create/terminate the worker instances.
 * RBAC: ClusterRole `cluster-autoscaler-management` grants read on CAPI objects and
   update/patch on MachineDeployments and their scale subresource. The workload kubeconfig
   is the admin kubeconfig from `clusterctl get kubeconfig`, so no extra workload RBAC is
@@ -61,9 +68,19 @@ The API is **self-hosted HTTPS directly on the manager** (no CDN):
   `infra/aws/capi/templates/cluster.yaml.tpl`:
   `cluster.x-k8s.io/cluster-api-autoscaler-node-group-min-size` / `-max-size`
   (gateway 1-2, inventory 1-3, payments 1-1).
-* CA only scales nodes when pods are Pending due to insufficient resources; HPA
-  (base `hpa.yaml`) does the pod-level scaling first. Remove the Deployment to opt out;
-  the annotations are harmless without CA.
+* CA only scales nodes when pods are Pending due to insufficient resources; HPA does
+  the pod-level scaling first. The AWS overlay (`infra/k8s/overlays/aws/kustomization.yaml`)
+  raises gateway/inventory CPU requests to `500m` and limits to `1000m`, and their HPA
+  `maxReplicas` to `6` at 60% CPU; `payments` stays at 1 pod. At peak load the HPAs want
+  more pods than three `t3.small` workers fit by requests, pods go `Pending`, CA bumps a
+  MachineDeployment replica (max 6 workers total), and CAPA launches another EC2 worker.
+  After load stops, HPAs return to 1/1 and CA removes unneeded workers after ~2 minutes.
+  Locally the base manifest stays at 100m requests with HPA max 2/3.
+* Opt out: re-run `install-addons.sh --without-cluster-autoscaler` (or omit/delete the
+  Deployment); the MachineDeployment annotations are harmless without CA. Remove the
+  Deployment manually if an older run installed it: `kubectl -n cluster-autoscaler delete deployment cluster-autoscaler`.
+* Not yet exercised live end to end; `install-addons.sh --without-cluster-autoscaler`
+  reverts to HPA-only pod scaling.
 
 ## Version sources
 
@@ -71,5 +88,6 @@ The API is **self-hosted HTTPS directly on the manager** (no CDN):
 * Gateway API v1.7.0 + NGF chart 2.9.2: same pair as `infra/scripts/install-addons.ps1`
   (local stack).
 * metrics-server chart 3.14.0 / metrics-server v0.9.x: same chart as local.
-* Cluster Autoscaler `cluster-autoscaler-1.35.3` (matches workload K8s 1.35; CAPI provider
-  and `--clusterapi-cloud-config-authoritative` verified in the 1.35.3 source).
+* Cluster Autoscaler `cluster-autoscaler-1.35.3` (matches workload K8s 1.35; open-source
+  `kubernetes/autoscaler`, Apache-2.0; CAPI provider and
+  `--clusterapi-cloud-config-authoritative` verified in the 1.35.3 source).

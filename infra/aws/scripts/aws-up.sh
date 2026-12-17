@@ -7,7 +7,7 @@
 #   bash infra/aws/scripts/aws-up.sh --resume --yes           # continue after a failure at the next step
 #   bash infra/aws/scripts/aws-up.sh --from deploy-app --yes  # re-run from a specific step
 #   bash infra/aws/scripts/aws-up.sh --skip-pages --yes       # skip gh variable + Pages workflow
-#   bash infra/aws/scripts/aws-up.sh --with-cluster-autoscaler --yes
+#   bash infra/aws/scripts/aws-up.sh --without-cluster-autoscaler --yes  # HPA-only, no EC2 node autoscaling
 #   bash infra/aws/scripts/aws-up.sh --help
 #
 # Steps (idempotent; completed steps are recorded in infra/aws/generated/aws-up.state):
@@ -20,7 +20,7 @@
 #   install-capi-tools infra/aws/scripts/install-capi-tools.sh
 #   render-cluster     infra/aws/capi/render-cluster.sh
 #   apply-cluster      infra/aws/scripts/apply-cluster.sh
-#   install-addons     infra/aws/scripts/install-addons.sh [--with-cluster-autoscaler]
+#   install-addons     infra/aws/scripts/install-addons.sh [--without-cluster-autoscaler]
 #   init-rds           infra/aws/scripts/init-rds.sh
 #   deploy-app         infra/aws/scripts/deploy-app.sh
 #   pages              gh variable set API_BASE_URL + gh workflow run frontend-pages.yml
@@ -70,7 +70,7 @@ ASSUME_YES=0
 RESUME=0
 FROM_STEP=""
 SKIP_PAGES=0
-WITH_AUTOSCALER=0
+WITH_AUTOSCALER=1
 ALLOW_NO_BUDGET=0
 
 while [ "$#" -gt 0 ]; do
@@ -83,6 +83,7 @@ while [ "$#" -gt 0 ]; do
       shift 2 ;;
     --skip-pages) SKIP_PAGES=1; shift ;;
     --with-cluster-autoscaler) WITH_AUTOSCALER=1; shift ;;
+    --without-cluster-autoscaler|--no-cluster-autoscaler) WITH_AUTOSCALER=0; shift ;;
     --allow-no-budget) ALLOW_NO_BUDGET=1; shift ;;
     -h|--help) print_usage_from_header; exit 0 ;;
     *) die "unknown argument: $1 (try --help)" ;;
@@ -122,7 +123,7 @@ resume_suffix() {
   local s=""
   if [ "${ASSUME_YES}" -eq 1 ]; then s+=" --yes"; fi
   if [ "${SKIP_PAGES}" -eq 1 ]; then s+=" --skip-pages"; fi
-  if [ "${WITH_AUTOSCALER}" -eq 1 ]; then s+=" --with-cluster-autoscaler"; fi
+  if [ "${WITH_AUTOSCALER}" -eq 0 ]; then s+=" --without-cluster-autoscaler"; fi
   if [ "${ALLOW_NO_BUDGET}" -eq 1 ]; then s+=" --allow-no-budget"; fi
   printf '%s' "${s}"
 }
@@ -559,8 +560,8 @@ step_apply_cluster() {
 
 step_install_addons() {
   ensure_manager_ssh
-  if [ "${WITH_AUTOSCALER}" -eq 1 ]; then
-    run_manager_step "infra/aws/scripts/install-addons.sh" --with-cluster-autoscaler
+  if [ "${WITH_AUTOSCALER}" -eq 0 ]; then
+    run_manager_step "infra/aws/scripts/install-addons.sh" --without-cluster-autoscaler
   else
     run_manager_step "infra/aws/scripts/install-addons.sh"
   fi

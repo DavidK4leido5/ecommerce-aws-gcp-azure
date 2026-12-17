@@ -1,6 +1,7 @@
-# OPTIONAL Cluster Autoscaler for the CAPI workload cluster.
-# Installed on the MANAGER K3s cluster by infra/aws/scripts/install-cluster-autoscaler.sh
-# (apply on the management cluster context, not on the workload cluster).
+# Cluster Autoscaler (CAPI provider) for the CAPI workload cluster.
+# Installed by default on the MANAGER K3s cluster via install-addons.sh ->
+# infra/aws/scripts/install-cluster-autoscaler.sh (apply on the management cluster
+# context, not on the workload cluster). Opt out with --without-cluster-autoscaler.
 #
 # How it works:
 #   - Runs on the manager and uses its in-cluster ServiceAccount to read/patch CAPI
@@ -13,11 +14,14 @@
 #     Those annotations are already set in infra/aws/capi/templates/cluster.yaml.tpl:
 #       gateway-md 1-2, inventory-md 1-3, payments-md 1-1.
 #   - Image v1.35.3 matches the workload Kubernetes v1.35.x; the CAPI cloud provider is
-#     compiled into the official registry.k8s.io/autoscaling/cluster-autoscaler image.
+#     compiled into the open-source registry.k8s.io/autoscaling/cluster-autoscaler image
+#     (kubernetes/autoscaler, Apache-2.0). No AWS-managed autoscaling service is used.
 #   - Single replica, leader election disabled: no Lease RBAC needed.
-#   - Use a single build of CA per CAPI/CA release; remove this Deployment to opt out.
-#     HPA (infra/k8s/base/hpa.yaml) scales pods; CA scales MachineDeployments when pods
-#     stay Pending because the 3 worker nodes have no room.
+#   - HPA (infra/k8s/overlays/aws) scales pods; CA scales MachineDeployments when pods
+#     stay Pending because the worker nodes have no room. Bounds: gateway-md 1-2,
+#     inventory-md 1-3, payments-md 1-1 (3 to 6 t3.small workers).
+#   - Scale-down timers are shortened to 2m for the demo so an extra EC2 worker returns
+#     after load stops; production clusters usually keep the 10m defaults.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -112,6 +116,12 @@ spec:
             - --node-group-auto-discovery=clusterapi:namespace=capi,clusterName=ecommerce-workload
             - --leader-elect=false
             - --v=2
+            # Demo tuning: act on unneeded/unready nodes after 2m instead of the 10m/20m
+            # defaults, and allow draining nodes that run pods with local/emptyDir storage.
+            - --scale-down-delay-after-add=2m
+            - --scale-down-unneeded-time=2m
+            - --scale-down-unready-time=2m
+            - --skip-nodes-with-local-storage=false
           resources:
             requests:
               cpu: 100m

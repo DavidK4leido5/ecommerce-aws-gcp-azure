@@ -497,6 +497,8 @@ verify in the AWS Pricing Calculator before applying.
 | CloudWatch/budget/data transfer | minimal for a demo | ~$0.00-2.00 |
 | **Total full stack** | | **~USD 150-155 / month** |
 
+That total assumes the baseline 3 workers. Cluster Autoscaler (installed by default on the manager; see `infra/aws/addons/README.md`) can grow the worker count from 3 to 6 `t3.small` instances while the cluster is under load: each extra worker adds roughly USD 22/month on demand while it exists (EC2 ~$16.64, 20 GB gp3 EBS ~$1.60, public IPv4 ~$3.65), so a fully scaled-out cluster costs roughly USD 215-220/month. Scale-in returns to the baseline after load stops.
+
 Budget: default `budget_limit_usd = "100"` with alerts at 80% actual and 100%
 forecasted. The full stack is roughly 150-155/month on-demand, so treat the alert
 as an early warning and set a limit that matches your tolerance. On a new AWS
