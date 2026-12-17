@@ -10,7 +10,7 @@
 #   - Stores generated app passwords locally in infra/aws/generated/rds-app-credentials.env
 #     (chmod 600, gitignored); re-runs reuse them.
 #   - Creates/updates namespace ecommerce and Secrets gateway-db / inventory-db /
-#     payments-db (key DATABASE_URL, sslmode=require) on the workload cluster.
+#     payments-db (key DATABASE_URL, sslmode=no-verify) on the workload cluster.
 #
 #   infra/aws/scripts/init-rds.sh
 #
