@@ -30,3 +30,6 @@ crash.log
 /infra/aws/terraform/terraform
 /infra/aws/terraform/terraform.exe
 /cmds.txt
+
+# Local session handoff (not part of the published project)
+/HANDOFF.md
