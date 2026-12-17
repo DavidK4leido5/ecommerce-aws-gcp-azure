@@ -105,7 +105,21 @@ if [ "${SKIP_IAM_BOOTSTRAP:-0}" = "1" ]; then
   log "skipping clusterawsadm bootstrap (SKIP_IAM_BOOTSTRAP=1)"
 else
   log "bootstrapping IAM via clusterawsadm (CloudFormation stack; this can take a few minutes)..."
-  clusterawsadm bootstrap iam create-cloudformation-stack --region "${AWS_REGION}"
+  # Re-running with an already up-to-date stack makes CloudFormation UpdateStack fail
+  # with 'No updates are to be performed' (exit 1); treat that as success for
+  # idempotent re-runs after a later step failed.
+  cfn_out=""
+  if cfn_out="$(clusterawsadm bootstrap iam create-cloudformation-stack --region "${AWS_REGION}" 2>&1)"; then
+    printf '%s\n' "${cfn_out}"
+  else
+    cfn_rc=$?
+    printf '%s\n' "${cfn_out}"
+    if printf '%s' "${cfn_out}" | grep -q 'No updates are to be performed'; then
+      log "CloudFormation stack already up to date (No updates are to be performed)"
+    else
+      die "clusterawsadm bootstrap iam create-cloudformation-stack failed (exit ${cfn_rc})"
+    fi
+  fi
 fi
 
 for profile in control-plane nodes controllers; do

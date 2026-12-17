@@ -261,7 +261,9 @@ Optional step: `bash infra/aws/scripts/install-cluster-autoscaler.sh` (or pass
    `clusterctl init --core cluster-api:v1.15.0 --bootstrap kubeadm:v1.15.0 --control-plane kubeadm:v1.15.0 --infrastructure aws:v2.13.1`
    (installs cert-manager v1.21.x if absent) and waits for the four controller
    Deployments. Re-running is safe: matching tool versions are skipped, the CFN stack is
-   updated in place, and clusterctl skips already-installed providers. If GitHub API
+   updated in place (an up-to-date stack makes CloudFormation report
+   `No updates are to be performed`, which the script treats as success), and clusterctl
+   skips already-installed providers. If GitHub API
    rate-limits clusterctl, export `GITHUB_TOKEN` and retry.
 2. **render-cluster.sh / apply-cluster.sh** - renders
    `infra/aws/capi/templates/cluster.yaml.tpl` into
