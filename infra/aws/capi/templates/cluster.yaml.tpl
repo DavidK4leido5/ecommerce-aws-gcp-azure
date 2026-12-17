@@ -224,7 +224,7 @@ spec:
     spec:
       preKubeadmCommands:
         - "grep -q '${MANAGER_PUBLIC_DNS}' /etc/hosts || echo '${MANAGER_PRIVATE_IP} ${MANAGER_PUBLIC_DNS}' >> /etc/hosts"
-        joinConfiguration:
+      joinConfiguration:
         nodeRegistration:
           kubeletExtraArgs:
             cloud-provider: external
@@ -301,7 +301,7 @@ spec:
       preKubeadmCommands:
         - "grep -q '${MANAGER_PUBLIC_DNS}' /etc/hosts || echo '${MANAGER_PRIVATE_IP} ${MANAGER_PUBLIC_DNS}' >> /etc/hosts"
         # 2 GB worker: add swap to reduce memory-pressure evictions when HPAs scale pods.
-        joinConfiguration:
+      joinConfiguration:
         nodeRegistration:
           kubeletExtraArgs:
             cloud-provider: external
@@ -378,7 +378,7 @@ spec:
       preKubeadmCommands:
         - "grep -q '${MANAGER_PUBLIC_DNS}' /etc/hosts || echo '${MANAGER_PRIVATE_IP} ${MANAGER_PUBLIC_DNS}' >> /etc/hosts"
         # 2 GB worker: add swap to reduce memory-pressure evictions when HPAs scale pods.
-        joinConfiguration:
+      joinConfiguration:
         nodeRegistration:
           kubeletExtraArgs:
             cloud-provider: external
