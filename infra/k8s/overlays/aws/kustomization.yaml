@@ -14,6 +14,14 @@ kind: Kustomization
 #      it to the ecommerce/default ServiceAccount when GHCR_TOKEN is set.
 #
 # No local Postgres, no local DB secrets: base references the secrets by name only.
+#
+# Dedicated micro VPS placement: each microservice's pods (and migration Job) carry a
+# nodeSelector for its own CAPI MachineDeployment pool (gateway/inventory/payments). The
+# pools' nodes get `ecommerce.microservice=<pool>` via kubelet --node-labels in
+# cluster.yaml.tpl, and each pool is a single t3.micro EC2 micro VPS at baseline.
+# Shared add-ons (NGF data plane/controller, metrics-server) are pinned to platform-md
+# via infra/aws/addons/*-values.yaml. Local Docker Desktop has no such labels and does not
+# use this overlay.
 resources:
   - ../../base
 
@@ -71,12 +79,9 @@ patches:
           name: CORS_ORIGINS
           value: https://davidk4leido5.github.io
 
-  # Node-autoscaling sizing (AWS only; local base keeps 100m requests and max 2/3 HPAs).
-  # Requests are what the scheduler and Cluster Autoscaler count. At 500m per pod and
-  # 60% CPU target, a k6 peak pushes gateway/inventory HPAs to want 6 pods each; those
-  # requests exceed the 3 workers' allocatable CPU, pods go Pending, Cluster Autoscaler
-  # increases a CAPI MachineDeployment, and CAPA creates another t3.small EC2 worker
-  # (bounds: gateway-md 1-2, inventory-md 1-3, payments-md 1-1).
+  # Dedicated micro VPS pools: gateway pods only on gateway-md nodes, inventory pods only on
+  # inventory-md, payments pod only on payments-md (platform add-ons are pinned by Helm
+  # values). This makes each microservice's EC2 autoscaling pool deterministic.
   - target:
       group: apps
       version: v1
@@ -84,6 +89,10 @@ patches:
       namespace: ecommerce
       name: gateway
     patch: |-
+      - op: add
+        path: /spec/template/spec/nodeSelector
+        value:
+          ecommerce.microservice: gateway
       - op: replace
         path: /spec/template/spec/containers/0/resources/requests/cpu
         value: 500m
@@ -94,12 +103,73 @@ patches:
       namespace: ecommerce
       name: inventory
     patch: |-
+      - op: add
+        path: /spec/template/spec/nodeSelector
+        value:
+          ecommerce.microservice: inventory
       - op: replace
         path: /spec/template/spec/containers/0/resources/requests/cpu
         value: 500m
       - op: replace
         path: /spec/template/spec/containers/0/resources/limits/cpu
         value: 1000m
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      namespace: ecommerce
+      name: payments
+    patch: |-
+      - op: add
+        path: /spec/template/spec/nodeSelector
+        value:
+          ecommerce.microservice: payments
+
+  # Migration Jobs are pinned to the same pool as their microservice.
+  - target:
+      group: batch
+      version: v1
+      kind: Job
+      namespace: ecommerce
+      name: migrate-gateway
+    patch: |-
+      - op: add
+        path: /spec/template/spec/nodeSelector
+        value:
+          ecommerce.microservice: gateway
+  - target:
+      group: batch
+      version: v1
+      kind: Job
+      namespace: ecommerce
+      name: migrate-inventory
+    patch: |-
+      - op: add
+        path: /spec/template/spec/nodeSelector
+        value:
+          ecommerce.microservice: inventory
+  - target:
+      group: batch
+      version: v1
+      kind: Job
+      namespace: ecommerce
+      name: migrate-payments
+    patch: |-
+      - op: add
+        path: /spec/template/spec/nodeSelector
+        value:
+          ecommerce.microservice: payments
+
+  # Micro VPS autoscaling sizing (AWS only; local base keeps 100m requests and HPA max 2/3).
+  # A t3.micro has 2 vCPU / 1 GiB. With all daemonsets, roughly 1.75 vCPU is available to
+  # app pods, so ONE gateway micro VPS fits 3 gateway pods at 500m CPU requests (1500m);
+  # the 4th pod stays Pending. HPA max is therefore 4 for gateway and inventory:
+  #   - HPA sees CPU above 60% of the 500m request (300m) under load and adds pods up to 4;
+  #   - the 4th gateway/inventory pod cannot be scheduled on its single micro VPS;
+  #   - Cluster Autoscaler matches the pod's nodeSelector using the pool's labels/capacity
+  #     annotations and raises gateway-md or inventory-md replicas (max 2 each);
+  #   - CAPA creates a second t3.micro for that pool; pods then fit 2 per micro VPS.
+  # Total micro VPS: 4 at baseline (gateway, inventory, payments, platform), max 6.
   - target:
       group: autoscaling
       version: v2
@@ -109,7 +179,7 @@ patches:
     patch: |-
       - op: replace
         path: /spec/maxReplicas
-        value: 6
+        value: 4
   - target:
       group: autoscaling
       version: v2
@@ -119,4 +189,4 @@ patches:
     patch: |-
       - op: replace
         path: /spec/maxReplicas
-        value: 6
+        value: 4

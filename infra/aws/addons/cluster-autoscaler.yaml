@@ -18,10 +18,15 @@
 #     (kubernetes/autoscaler, Apache-2.0). No AWS-managed autoscaling service is used.
 #   - Single replica, leader election disabled: no Lease RBAC needed.
 #   - HPA (infra/k8s/overlays/aws) scales pods; CA scales MachineDeployments when pods
-#     stay Pending because the worker nodes have no room. Bounds: gateway-md 1-2,
-#     inventory-md 1-3, payments-md 1-1 (3 to 6 t3.small workers).
-#   - Scale-down timers are shortened to 2m for the demo so an extra EC2 worker returns
-#     after load stops; production clusters usually keep the 10m defaults.
+#     stay Pending because their dedicated micro VPS pool has no room. Bounds:
+#     gateway-md 1-2, inventory-md 1-2, payments-md 1-1, platform-md 1-1
+#     (4 t3.micro workers at baseline, up to 6).
+#   - Each MachineDeployment carries capacity annotations (cpu 1750m, memory 768Mi,
+#     labels ecommerce.microservice=<pool>) because the CAPI provider builds its
+#     scale-up template node from those annotations plus existing node labels; the
+#     labels are what let it match a Pending pod's nodeSelector to the right pool.
+#   - Scale-down timers are shortened to 2m for the demo so an extra EC2 micro VPS
+#     returns after load stops; production clusters usually keep the 10m defaults.
 apiVersion: v1
 kind: Namespace
 metadata:

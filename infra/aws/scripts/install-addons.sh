@@ -133,6 +133,6 @@ log "  Gateway API          : ${GATEWAY_API_VERSION}"
 log "  NGINX Gateway Fabric : ${NGF_CHART_VERSION} (NodePort 30080, NGF_NAMESPACE=${NGF_NAMESPACE})"
 log "  metrics-server       : chart ${METRICS_SERVER_CHART_VERSION}"
 if [ "${WITH_AUTOSCALER}" -eq 1 ]; then
-  log "  Cluster Autoscaler   : v1.35.3 on the manager cluster (MachineDeployments gateway-md 1-2, inventory-md 1-3, payments-md 1-1)"
+  log "  Cluster Autoscaler   : v1.35.3 on the manager cluster (pools gateway-md 1-2, inventory-md 1-2, payments-md 1-1, platform-md 1-1)"
 fi
 log "Next: infra/aws/scripts/init-rds.sh"

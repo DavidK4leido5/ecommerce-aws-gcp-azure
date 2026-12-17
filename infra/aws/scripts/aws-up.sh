@@ -37,7 +37,7 @@
 #   - GHCR packages public, or export GHCR_TOKEN=<PAT read:packages> (optional GHCR_USERNAME).
 #
 # Cost guard: refuses to start when budget_alert_email is missing or enable_budget=false in
-# terraform.tfvars (override only with --allow-no-budget). Prints the ~USD 150-155/month
+# terraform.tfvars (override only with --allow-no-budget). Prints the ~USD 140-145/month baseline
 # full-stack estimate (ap-southeast-1) and warns when budget_limit_usd is 0 (Terraform then
 # creates no AWS Budget) or below the estimate. Confirmation: type "yes" (skipped with --yes).
 #
@@ -206,7 +206,7 @@ else
       warn "budget_limit_usd='${BUDGET_LIMIT}' in ${TFVARS_FILE}: Terraform creates NO AWS Budget (a positive limit such as \"100\" enables 80%/100% email alerts). Rely on the cost warning and aws-down.sh." ;;
     *)
       if awk -v n="${BUDGET_LIMIT}" 'BEGIN { exit !(n + 0 < 150) }'; then
-        warn "budget_limit_usd=${BUDGET_LIMIT} is below the estimated full-stack on-demand cost (~USD 150-155/month); alerts may fire immediately."
+        warn "budget_limit_usd=${BUDGET_LIMIT} is below the estimated full-stack on-demand cost (~USD 140-145/month baseline); alerts may fire immediately."
       fi ;;
   esac
 fi
@@ -325,7 +325,7 @@ CONFIRM_TEXT="$(cat <<EOF
 Bring up / redeploy the AWS stack in ${AWS_REGION} (account ${AWS_ACCOUNT}) and refresh GitHub Pages.
   Steps to run : ${STEPS_TO_RUN[*]}
   Terraform    : init + apply -auto-approve in ${TERRAFORM_DIR}
-  Cost         : ~USD 150-155/month on-demand for the full stack (ap-southeast-1); destroy when idle
+  Cost         : ~USD 140-145/month baseline on-demand for the full stack (ap-southeast-1); destroy when idle
   Budget       : email='${BUDGET_EMAIL:-<unset>}', limit='${BUDGET_LIMIT:-<unset>}', enable_budget='${ENABLE_BUDGET:-true}'
   GitHub Pages : ${PAGES_PLAN}
   Log file     : ${LOG_FILE}

@@ -81,9 +81,9 @@ ${PUBLIC_SUBNETS_YAML}
       node: ${WORKLOAD_SECURITY_GROUP_ID}
 ---
 # Single control plane (t3.small x86_64, Free Tier eligible) managed by KCP.
-# CAPA's Ubuntu 24.04 AMIs (owner 819546954734) are x86_64 only, so workload nodes use
-# t3.small (no swap: kubelet defaults to failSwapOn=true and refused to start with our
-# swapfile); the manager is arm64 t4g.small on a Canonical AMI (see Terraform).
+# CAPA's Ubuntu 24.04 AMIs (owner 819546954734) are x86_64 only, so workers are x86_64
+# t3.micro "micro VPS" instances (2 vCPU, 1 GiB, no swap: kubelet defaults to
+# failSwapOn=true); the manager is arm64 t4g.small on a Canonical AMI (see Terraform).
 # apiServer.certSANs includes the EIP public DNS name and the EIP itself so TLS verifies
 # for both the DNS endpoint and direct-IP debugging. Kubelet uses the external AWS CCM
 # (cloud-provider=external), which is installed by the ClusterResourceSet below.
@@ -150,9 +150,20 @@ spec:
         type: gp3
 ---
 # ---------------------------------------------------------------------------
-# Worker MachineDeployments: gateway-md (1-2), inventory-md (1-3), payments-md (1-1)
-# Autoscaler annotations are harmless without Cluster Autoscaler; when
-# infra/aws/scripts/install-cluster-autoscaler.sh is run they bound node scaling.
+# Worker MachineDeployments = one dedicated micro VPS pool per microservice + one for
+# shared cluster add-ons (all t3.micro x86_64, Free Tier eligible):
+#   gateway-md  1-2   gateway pods only        (nodeSelector ecommerce.microservice=gateway)
+#   inventory-md 1-2  inventory pods only      (nodeSelector ecommerce.microservice=inventory)
+#   payments-md 1-1   payments pod only        (nodeSelector ecommerce.microservice=payments)
+#   platform-md 1-1   NGF + metrics-server     (nodeSelector ecommerce.microservice=platform)
+# KubeadmConfigTemplate joinConfiguration sets the node label via kubelet --node-labels;
+# the AWS overlay adds the matching nodeSelector to each Deployment/Job. Cluster Autoscaler
+# (installed by default on the manager) reads the min/max + capacity/labels annotations
+# below: capacity.cluster-autoscaler.kubernetes.io/labels lets its CAPI provider match a
+# Pending pod's nodeSelector to the right pool, and cpu/memory approximate the t3.micro
+# capacity available to app pods (2 vCPU minus Calico 250m; 1 GiB minus system reserve).
+# Without the labels annotation, the CAPI provider's template node would only carry
+# standard labels (arch/os/zone) and nodeSelector-pinned pods would never trigger it.
 # ---------------------------------------------------------------------------
 apiVersion: cluster.x-k8s.io/v1beta1
 kind: MachineDeployment
@@ -165,6 +176,9 @@ metadata:
   annotations:
     cluster.x-k8s.io/cluster-api-autoscaler-node-group-min-size: "1"
     cluster.x-k8s.io/cluster-api-autoscaler-node-group-max-size: "2"
+    capacity.cluster-autoscaler.kubernetes.io/cpu: "1750m"
+    capacity.cluster-autoscaler.kubernetes.io/memory: "768Mi"
+    capacity.cluster-autoscaler.kubernetes.io/labels: "ecommerce.microservice=gateway"
 spec:
   clusterName: ecommerce-workload
   replicas: ${GATEWAY_MD_REPLICAS}
@@ -228,6 +242,7 @@ spec:
         nodeRegistration:
           kubeletExtraArgs:
             cloud-provider: external
+            node-labels: "ecommerce.microservice=gateway"
           name: '{{ ds.meta_data.local_hostname }}'
 ---
 apiVersion: cluster.x-k8s.io/v1beta1
@@ -240,7 +255,10 @@ metadata:
     app.kubernetes.io/component: inventory
   annotations:
     cluster.x-k8s.io/cluster-api-autoscaler-node-group-min-size: "1"
-    cluster.x-k8s.io/cluster-api-autoscaler-node-group-max-size: "3"
+    cluster.x-k8s.io/cluster-api-autoscaler-node-group-max-size: "2"
+    capacity.cluster-autoscaler.kubernetes.io/cpu: "1750m"
+    capacity.cluster-autoscaler.kubernetes.io/memory: "768Mi"
+    capacity.cluster-autoscaler.kubernetes.io/labels: "ecommerce.microservice=inventory"
 spec:
   clusterName: ecommerce-workload
   replicas: ${INVENTORY_MD_REPLICAS}
@@ -300,11 +318,11 @@ spec:
     spec:
       preKubeadmCommands:
         - "grep -q '${MANAGER_PUBLIC_DNS}' /etc/hosts || echo '${MANAGER_PRIVATE_IP} ${MANAGER_PUBLIC_DNS}' >> /etc/hosts"
-        # 2 GB worker: add swap to reduce memory-pressure evictions when HPAs scale pods.
       joinConfiguration:
         nodeRegistration:
           kubeletExtraArgs:
             cloud-provider: external
+            node-labels: "ecommerce.microservice=inventory"
           name: '{{ ds.meta_data.local_hostname }}'
 ---
 apiVersion: cluster.x-k8s.io/v1beta1
@@ -318,6 +336,9 @@ metadata:
   annotations:
     cluster.x-k8s.io/cluster-api-autoscaler-node-group-min-size: "1"
     cluster.x-k8s.io/cluster-api-autoscaler-node-group-max-size: "1"
+    capacity.cluster-autoscaler.kubernetes.io/cpu: "1750m"
+    capacity.cluster-autoscaler.kubernetes.io/memory: "768Mi"
+    capacity.cluster-autoscaler.kubernetes.io/labels: "ecommerce.microservice=payments"
 spec:
   clusterName: ecommerce-workload
   replicas: ${PAYMENTS_MD_REPLICAS}
@@ -377,11 +398,95 @@ spec:
     spec:
       preKubeadmCommands:
         - "grep -q '${MANAGER_PUBLIC_DNS}' /etc/hosts || echo '${MANAGER_PRIVATE_IP} ${MANAGER_PUBLIC_DNS}' >> /etc/hosts"
-        # 2 GB worker: add swap to reduce memory-pressure evictions when HPAs scale pods.
       joinConfiguration:
         nodeRegistration:
           kubeletExtraArgs:
             cloud-provider: external
+            node-labels: "ecommerce.microservice=payments"
+          name: '{{ ds.meta_data.local_hostname }}'
+---
+# Platform pool (1 x t3.micro): shared cluster add-ons only. NGF controller, NGF data plane
+# (NginxProxy pod nodeSelector), cert-generator Job and metrics-server are pinned here via
+# infra/aws/addons/{ngf,metrics-server}-values.yaml so the three service micro VPS pools
+# stay dedicated to their microservice's pods (plus DaemonSets: Calico/kube-proxy).
+apiVersion: cluster.x-k8s.io/v1beta1
+kind: MachineDeployment
+metadata:
+  name: platform-md
+  namespace: capi
+  labels:
+    app.kubernetes.io/part-of: ecommerce
+    app.kubernetes.io/component: platform
+  annotations:
+    cluster.x-k8s.io/cluster-api-autoscaler-node-group-min-size: "1"
+    cluster.x-k8s.io/cluster-api-autoscaler-node-group-max-size: "1"
+    capacity.cluster-autoscaler.kubernetes.io/cpu: "1750m"
+    capacity.cluster-autoscaler.kubernetes.io/memory: "768Mi"
+    capacity.cluster-autoscaler.kubernetes.io/labels: "ecommerce.microservice=platform"
+spec:
+  clusterName: ecommerce-workload
+  replicas: ${PLATFORM_MD_REPLICAS}
+  selector:
+    matchLabels:
+      cluster.x-k8s.io/cluster-name: ecommerce-workload
+      cluster.x-k8s.io/deployment-name: platform-md
+  template:
+    metadata:
+      labels:
+        cluster.x-k8s.io/cluster-name: ecommerce-workload
+        cluster.x-k8s.io/deployment-name: platform-md
+        app.kubernetes.io/part-of: ecommerce
+        app.kubernetes.io/component: platform
+    spec:
+      clusterName: ecommerce-workload
+      version: ${KUBERNETES_VERSION}
+      bootstrap:
+        configRef:
+          apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+          kind: KubeadmConfigTemplate
+          name: platform-md
+      infrastructureRef:
+        apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+        kind: AWSMachineTemplate
+        name: platform-md
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+kind: AWSMachineTemplate
+metadata:
+  name: platform-md
+  namespace: capi
+  labels:
+    app.kubernetes.io/part-of: ecommerce
+    app.kubernetes.io/component: platform
+spec:
+  template:
+    spec:
+      iamInstanceProfile: nodes.cluster-api-provider-aws.sigs.k8s.io
+      instanceType: ${WORKER_MACHINE_TYPE}
+      publicIP: true
+      sshKeyName: ${SSH_KEY_NAME}
+      rootVolume:
+        size: 20
+        type: gp3
+---
+apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+kind: KubeadmConfigTemplate
+metadata:
+  name: platform-md
+  namespace: capi
+  labels:
+    app.kubernetes.io/part-of: ecommerce
+    app.kubernetes.io/component: platform
+spec:
+  template:
+    spec:
+      preKubeadmCommands:
+        - "grep -q '${MANAGER_PUBLIC_DNS}' /etc/hosts || echo '${MANAGER_PRIVATE_IP} ${MANAGER_PUBLIC_DNS}' >> /etc/hosts"
+      joinConfiguration:
+        nodeRegistration:
+          kubeletExtraArgs:
+            cloud-provider: external
+            node-labels: "ecommerce.microservice=platform"
           name: '{{ ds.meta_data.local_hostname }}'
 ---
 # ---------------------------------------------------------------------------
