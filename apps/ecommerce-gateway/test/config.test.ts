@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_DB_POOL_MAX,
   DEFAULT_INVENTORY_GRPC_URL,
   DEFAULT_PAYMENTS_GRPC_URL,
   DEFAULT_PORT,
+  getDatabasePoolMax,
   loadConfig,
   requireDatabaseUrl,
 } from '../src/config';
@@ -14,12 +16,14 @@ describe('loadConfig', () => {
     expect(loadConfig({ DATABASE_URL: DB })).toEqual({
       port: DEFAULT_PORT,
       databaseUrl: DB,
+      databasePoolMax: DEFAULT_DB_POOL_MAX,
       inventoryGrpcUrl: DEFAULT_INVENTORY_GRPC_URL,
       paymentsGrpcUrl: DEFAULT_PAYMENTS_GRPC_URL,
       corsOrigins: [],
       prometheusUrl: null,
     });
     expect(DEFAULT_PORT).toBe(3000);
+    expect(DEFAULT_DB_POOL_MAX).toBe(5);
     expect(DEFAULT_INVENTORY_GRPC_URL).toBe('inventory:50051');
     expect(DEFAULT_PAYMENTS_GRPC_URL).toBe('payments:50051');
   });
@@ -29,6 +33,7 @@ describe('loadConfig', () => {
       loadConfig({
         DATABASE_URL: `  ${DB}  `,
         PORT: '8080',
+        DB_POOL_MAX: ' 7 ',
         INVENTORY_GRPC_URL: '  inventory:6000  ',
         PAYMENTS_GRPC_URL: 'payments:6001',
         CORS_ORIGINS: ' https://davidk4leido5.github.io/ , http://localhost:3000 , https://davidk4leido5.github.io ',
@@ -37,6 +42,7 @@ describe('loadConfig', () => {
     ).toEqual({
       port: 8080,
       databaseUrl: DB,
+      databasePoolMax: 7,
       inventoryGrpcUrl: 'inventory:6000',
       paymentsGrpcUrl: 'payments:6001',
       corsOrigins: ['https://davidk4leido5.github.io', 'http://localhost:3000'],
@@ -89,4 +95,27 @@ describe('loadConfig', () => {
   it.each(['abc', '0', '65536', '3.5', '-1'])('rejects invalid PORT %s', (port) => {
     expect(() => loadConfig({ DATABASE_URL: DB, PORT: port })).toThrow('PORT must be an integer between 1 and 65535');
   });
+
+  it('defaults DB_POOL_MAX to 5 when unset, blank, or whitespace-only', () => {
+    expect(loadConfig({ DATABASE_URL: DB }).databasePoolMax).toBe(5);
+    expect(loadConfig({ DATABASE_URL: DB, DB_POOL_MAX: '' }).databasePoolMax).toBe(5);
+    expect(loadConfig({ DATABASE_URL: DB, DB_POOL_MAX: '  \t ' }).databasePoolMax).toBe(5);
+    expect(getDatabasePoolMax({})).toBe(5);
+    expect(getDatabasePoolMax({ DB_POOL_MAX: '   ' })).toBe(5);
+  });
+
+  it('trims and parses a positive integer DB_POOL_MAX', () => {
+    expect(getDatabasePoolMax({ DB_POOL_MAX: ' 8 ' })).toBe(8);
+    expect(loadConfig({ DATABASE_URL: DB, DB_POOL_MAX: '1' }).databasePoolMax).toBe(1);
+  });
+
+  it.each(['0', '-1', '1.5', '5.0', 'NaN', 'abc', '1e2', 'Infinity', '5abc'])(
+    'rejects invalid DB_POOL_MAX %s naming the variable and value',
+    (value) => {
+      expect(() => getDatabasePoolMax({ DB_POOL_MAX: value })).toThrow(
+        `DB_POOL_MAX must be a positive integer (received "${value}")`,
+      );
+      expect(() => loadConfig({ DATABASE_URL: DB, DB_POOL_MAX: ` ${value} ` })).toThrow('DB_POOL_MAX');
+    },
+  );
 });

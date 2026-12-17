@@ -1,10 +1,13 @@
 export type PaymentsProviderName = 'mock' | 'stripe';
 export type MockPaymentOutcome = 'success' | 'fail';
 
+export const DEFAULT_DB_POOL_MAX = 5;
+
 export interface AppConfig {
   port: number;
   grpcPort: number;
   databaseUrl: string;
+  databasePoolMax: number;
   paymentsProvider: PaymentsProviderName;
   mockPaymentOutcome: MockPaymentOutcome;
   stripeSecretKey: string;
@@ -23,6 +26,18 @@ function parsePort(name: string, raw: string | undefined, fallback: number): num
     throw new Error(`${name} must be an integer between 1 and 65535`);
   }
   return port;
+}
+
+export function getDatabasePoolMax(env: NodeJS.ProcessEnv = process.env): number {
+  const value = env.DB_POOL_MAX?.trim();
+  if (!value) {
+    return DEFAULT_DB_POOL_MAX;
+  }
+  const max = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(max) || max < 1) {
+    throw new Error(`DB_POOL_MAX must be a positive integer (received "${value}")`);
+  }
+  return max;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
@@ -53,6 +68,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     port,
     grpcPort,
     databaseUrl,
+    databasePoolMax: getDatabasePoolMax(env),
     paymentsProvider,
     mockPaymentOutcome,
     stripeSecretKey,

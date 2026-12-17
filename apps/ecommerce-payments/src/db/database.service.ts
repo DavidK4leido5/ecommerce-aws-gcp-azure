@@ -13,7 +13,7 @@ export class DatabaseService implements OnModuleDestroy {
   readonly db: Database;
 
   constructor(@Inject(APP_CONFIG) config: AppConfig) {
-    this.pool = new Pool({ connectionString: config.databaseUrl });
+    this.pool = new Pool({ connectionString: config.databaseUrl, max: config.databasePoolMax });
     this.pool.on('error', (error) => {
       this.logger.error(`Unexpected PostgreSQL pool error: ${error.message}`);
     });

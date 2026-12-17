@@ -23,6 +23,7 @@ function makeConfig(overrides: Partial<GatewayConfig> = {}): GatewayConfig {
   return {
     port: 3000,
     databaseUrl: 'postgres://postgres:postgres@localhost:5432/gateway_db',
+    databasePoolMax: 5,
     inventoryGrpcUrl: 'inventory:50051',
     paymentsGrpcUrl: 'payments:50051',
     corsOrigins: [],

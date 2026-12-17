@@ -12,6 +12,7 @@ through Drizzle + `pg`.
 | Env | Default | Notes |
 | --- | --- | --- |
 | `DATABASE_URL` | required | Postgres connection string for `gateway_db`; startup fails fast with a clear error when missing. |
+| `DB_POOL_MAX` | `5` | Maximum connections in this process's `pg` Pool. Positive integer only; unset/blank uses 5 and an invalid value fails startup. Tune with the RDS connection budget below. |
 | `PORT` | `3000` | Must be an integer 1..65535. |
 | `INVENTORY_GRPC_URL` | `inventory:50051` | Inventory service address. |
 | `PAYMENTS_GRPC_URL` | `payments:50051` | Payments service address. |
@@ -120,6 +121,10 @@ Inventory contract in use: insufficient stock (including unknown product) = `FAI
 ## Database (`gateway_db`)
 
 `src/db/schema.ts` defines `products`, `orders` (unique nullable `idempotency_key`), and `order_items` (`order_id` FK cascade, index on `order_id`). Migration `drizzle/0000_easy_gravity.sql` is generated with `drizzle-kit generate`. `seed.ts` inserts `catalogSeed` in order using `onConflictDoNothing({ target: products.id })` and deterministic `created_at` timestamps so product order is stable. `inventory`/`payments` own their own databases; gateway never touches them.
+
+### Connection budget and `DB_POOL_MAX` (AWS RDS)
+
+`DB_POOL_MAX` sets the `pg` Pool `max` for this process: default `5`, positive integer only. Unset or blank uses 5; an invalid value fails startup with `DB_POOL_MAX must be a positive integer`. On AWS the RDS `db.t4g.micro` instance allows `max_connections=79` with `superuser_reserved_connections=3` (about 76 usable). At the HPA maximum of 12 app pods across gateway, inventory and payments, default 5 gives at most 60 runtime connections; the 8 loaded gateway/inventory pods in a products-load run use at most 40. The 19:05 run on 2026-12-17 used the old default of 10: 8 loaded pods x 10 = 80, CloudWatch `DatabaseConnections` peaked at 80, and the gateway returned 1,719 HTTP 502s on `/api/products` (0.43%) from RDS connection exhaustion. Keep `active app pods x DB_POOL_MAX <= 60`; add PgBouncer only if you scale beyond this budget. Migration/seed Jobs are transient and outside steady load. The cap is in code and awaits redeploy plus a live retest.
 
 ## Metrics
 

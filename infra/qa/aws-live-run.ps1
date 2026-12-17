@@ -17,7 +17,7 @@ Requires the stack to be up already (aws-up.sh completed). Does not tear AWS dow
 How long the smoke gate may wait for backend, Prometheus and Pages readiness. Default 480.
 
 .PARAMETER PeakVus
-Peak virtual users for the k6 products scenario. Default 160.
+Peak virtual users for the k6 products scenario. Default 160 is a regression load; raise it (for example 240 or 320) for max-throughput and capacity runs.
 
 .PARAMETER ThinkTimeMs
 Think time between product requests per VU in ms. Default 50.
@@ -46,6 +46,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File infra/qa/aws-live-run.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File infra/qa/aws-live-run.ps1 -SkipLoad
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File infra/qa/aws-live-run.ps1 -PeakVus 220 -ThinkTimeMs 30 -HoldSeconds 360
+.EXAMPLE
+powershell -NoProfile -ExecutionPolicy Bypass -File infra/qa/aws-live-run.ps1 -PeakVus 240 -ThinkTimeMs 30 -HoldSeconds 360
 #>[CmdletBinding()]
 param(
     [ValidateRange(0, 1800)]
@@ -237,11 +239,12 @@ if (Test-Path -LiteralPath $watchLog) { $watchText = Get-Content -LiteralPath $w
 # Node scale-out requires a new VPS: NODE +, or pod/HPA counts above 2 (the 3rd/4th replica
 # stays Pending while Cluster Autoscaler adds a node). HPA -> 2/2 and PODS -> 2 now mean
 # two pods packed on the first VPS and add no node, so they are not scale-out. Cluster
-# Autoscaler's TriggeredScaleUp event lives on the manager cluster, not the workload event
-# feed read by the watcher, so it cannot be detected here.
-$scaleOutSeen = $watchText -match 'NODE \+|PODS .* -> (?:3|4)|HPA .* -> \d+/[34]'
+# Autoscaler's TriggeredScaleUp event appears on the Pending pod in the events feed the
+# watcher reads (19:05 run: gateway 19:07:06, inventory 19:07:24), so EVENT [TriggeredScaleUp]
+# is an earlier scale-out signal. NODE + remains the definitive proof that a VPS was added.
+$scaleOutSeen = $watchText -match 'NODE \+|EVENT \[TriggeredScaleUp\]|PODS .* -> (?:3|4)|HPA .* -> \d+/[34]'
 if (-not $scaleOutSeen) {
-    Write-Host '[orchestrator] No node scale-out lines (NODE + or pods/HPA above 2) seen in the watcher log; asking watcher to stop after a short settle so teardown is not delayed. If the HPA only reached 2 replicas, that packs two pods on one VPS; rerun with a higher -PeakVus (for example 240) to exercise a new VPS.'
+    Write-Host '[orchestrator] No node scale-out lines (NODE +, EVENT [TriggeredScaleUp], or pods/HPA above 2) seen in the watcher log; asking watcher to stop after a short settle so teardown is not delayed. If the HPA only reached 2 replicas, that packs two pods on one VPS; rerun with a higher -PeakVus (for example 240) to exercise a new VPS.'
     Set-Content -LiteralPath $stopFile -Value 'stop' -Encoding ASCII
     $null = Wait-Job -Job $watchJob -Timeout 45
 } else {
@@ -276,11 +279,16 @@ if (Test-Path -LiteralPath $watchJson) {
         $changes = @($evidence.timeline | Where-Object { $_.message -notmatch '^BASELINE' })
         $nodeAdded = @($changes | Where-Object { $_.message -match '^NODE \+' }).Count
         $nodeRemoved = @($changes | Where-Object { $_.message -match '^NODE -' }).Count
+        $triggered = @($changes | Where-Object { $_.message -match '^EVENT \[TriggeredScaleUp\]' }).Count
         Write-Host ''
         Write-Host ("Watcher evidence: " + $watchJson)
-        Write-Host ("  timeline changes: " + $changes.Count + " (NODE +: " + $nodeAdded + ", NODE -: " + $nodeRemoved + "), snapshots: " + @($evidence.snapshots).Count)
+        Write-Host ("  timeline changes: " + $changes.Count + " (NODE +: " + $nodeAdded + ", NODE -: " + $nodeRemoved + ", TriggeredScaleUp: " + $triggered + "), snapshots: " + @($evidence.snapshots).Count)
         if ($nodeAdded -eq 0) {
-            Write-Host '  [WARN] No NODE + recorded: replicas may have packed onto the existing VPS only (healthy 2-pods/VPS state, not a node scale-out). To exercise Cluster Autoscaler, rerun with a higher -PeakVus (for example 240) or lower -ThinkTimeMs.' -ForegroundColor Yellow
+            if ($triggered -gt 0) {
+                Write-Host '  [WARN] TriggeredScaleUp was recorded, but no NODE + appeared in this watcher window: Cluster Autoscaler requested a new VPS; it may still be joining. Check the tail of watch.log, CAPI MachineDeployments and Cluster Autoscaler logs.' -ForegroundColor Yellow
+            } else {
+                Write-Host '  [WARN] No NODE + recorded: replicas may have packed onto the existing VPS only (healthy 2-pods/VPS state, not a node scale-out). To exercise Cluster Autoscaler, rerun with a higher -PeakVus (for example 240) or lower -ThinkTimeMs.' -ForegroundColor Yellow
+            }
         }
         $finalNodeText = ($evidence.final.nodeCounts.PSObject.Properties | ForEach-Object { $_.Name + '=' + $_.Value }) -join ', '
         $finalPodText = ($evidence.final.podCounts.PSObject.Properties | ForEach-Object { $_.Name + '=' + $_.Value }) -join ', '
@@ -315,5 +323,5 @@ if (-not $watchSummaryOk) {
     exit 1
 }
 Write-Host ''
-Write-Host 'Live test sequence completed. Review the watcher timeline (NODE +, PODS, HPA, NODE -) and k6 summary, then tear down with aws-down.sh --yes.' -ForegroundColor Green
+Write-Host 'Live test sequence completed. Review the watcher timeline (TriggeredScaleUp, NODE +, PODS, HPA, NODE -) and k6 summary (post-fix: expect 0 502s), then tear down with aws-down.sh --yes.' -ForegroundColor Green
 exit 0

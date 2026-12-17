@@ -151,10 +151,14 @@ The API is **self-hosted HTTPS directly on the manager** (no CDN):
 * Opt out: re-run `install-addons.sh --without-cluster-autoscaler` (or omit/delete the
   Deployment); the MachineDeployment annotations are harmless without CA. Remove the
   Deployment manually if an older run installed it: `kubectl -n cluster-autoscaler delete deployment cluster-autoscaler`.
-* The earlier one-pod-per-VPS layout was exercised live on 2026-12-17; the current
-  two-pods-per-VPS layout, its 3rd-replica node scale-out, CoreDNS pinning and payments
-  HPA are statically validated only. `install-addons.sh --without-cluster-autoscaler`
-  reverts to HPA-only pod scaling.
+* The earlier one-pod-per-VPS layout was exercised live on 2026-12-17, and the current
+  two-pods-per-VPS layout and its 3rd-replica node scale-out were exercised live later
+  the same day (gateway and inventory: 2->4 Pending, CA `TriggeredScaleUp` on the Pending
+  pods, two new `t3.micro` VPS, 4/4 ready pods per service, then scale-in to 5 nodes).
+  The payments HPA is still not exercised by products-only load (no checkout traffic),
+  and the `DB_POOL_MAX` connection-cap retest is outstanding; see
+  `docs/aws-test-plan.md`. `install-addons.sh --without-cluster-autoscaler` reverts to
+  HPA-only pod scaling.
 
 ## Version sources
 

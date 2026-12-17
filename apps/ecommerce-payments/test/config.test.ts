@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { loadConfig } from '../src/config';
+import { DEFAULT_DB_POOL_MAX, getDatabasePoolMax, loadConfig } from '../src/config';
 
 const DATABASE_URL = 'postgresql://postgres:postgres@localhost:5432/payments_db';
 
@@ -11,11 +11,13 @@ describe('loadConfig', () => {
       port: 3000,
       grpcPort: 50051,
       databaseUrl: DATABASE_URL,
+      databasePoolMax: DEFAULT_DB_POOL_MAX,
       paymentsProvider: 'mock',
       mockPaymentOutcome: 'success',
       stripeSecretKey: '',
       stripeTestPaymentMethod: 'pm_card_visa',
     });
+    expect(DEFAULT_DB_POOL_MAX).toBe(5);
   });
 
   it('requires DATABASE_URL', () => {
@@ -63,4 +65,27 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ DATABASE_URL, PORT: 'abc' })).toThrow(/PORT/);
     expect(() => loadConfig({ DATABASE_URL, GRPC_PORT: '70000' })).toThrow(/GRPC_PORT/);
   });
+
+  it('defaults DB_POOL_MAX to 5 when unset, blank, or whitespace-only', () => {
+    expect(loadConfig({ DATABASE_URL }).databasePoolMax).toBe(5);
+    expect(loadConfig({ DATABASE_URL, DB_POOL_MAX: '' }).databasePoolMax).toBe(5);
+    expect(loadConfig({ DATABASE_URL, DB_POOL_MAX: '  \t ' }).databasePoolMax).toBe(5);
+    expect(getDatabasePoolMax({})).toBe(5);
+    expect(getDatabasePoolMax({ DB_POOL_MAX: '   ' })).toBe(5);
+  });
+
+  it('trims and parses a positive integer DB_POOL_MAX', () => {
+    expect(getDatabasePoolMax({ DB_POOL_MAX: ' 8 ' })).toBe(8);
+    expect(loadConfig({ DATABASE_URL, DB_POOL_MAX: '1' }).databasePoolMax).toBe(1);
+  });
+
+  it.each(['0', '-1', '1.5', '5.0', 'NaN', 'abc', '1e2', 'Infinity', '5abc'])(
+    'rejects invalid DB_POOL_MAX %s naming the variable and value',
+    (value) => {
+      expect(() => getDatabasePoolMax({ DB_POOL_MAX: value })).toThrow(
+        `DB_POOL_MAX must be a positive integer (received "${value}")`,
+      );
+      expect(() => loadConfig({ DATABASE_URL, DB_POOL_MAX: ` ${value} ` })).toThrow('DB_POOL_MAX');
+    },
+  );
 });

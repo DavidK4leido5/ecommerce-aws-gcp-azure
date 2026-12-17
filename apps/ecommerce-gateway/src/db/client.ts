@@ -14,7 +14,7 @@ export class DatabaseConnection implements OnModuleDestroy {
   constructor(@Inject(APP_CONFIG) config: GatewayConfig) {
     this.pool = new Pool({
       connectionString: config.databaseUrl,
-      max: 10,
+      max: config.databasePoolMax,
       connectionTimeoutMillis: 5000,
       idleTimeoutMillis: 30000,
       application_name: 'ecommerce-gateway',

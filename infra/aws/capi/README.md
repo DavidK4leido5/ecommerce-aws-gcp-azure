@@ -250,7 +250,7 @@ bash infra/aws/scripts/init-rds.sh
 bash infra/aws/scripts/deploy-app.sh
 ```
 
-Cluster Autoscaler is installed by default in step 3 (open-source `kubernetes/autoscaler` on the manager; opt out with `--without-cluster-autoscaler`). To reinstall it or refresh its workload-kubeconfig Secret after rotating the kubeconfig, run `bash infra/aws/scripts/install-cluster-autoscaler.sh`. Requires the workload kubeconfig from step 2. The AWS overlay requests 500m CPU and HPA max 2 for all three services (gateway/inventory/payments), pins each service's pods (and migration Job) to its own `t3.micro` pool via `nodeSelector: ecommerce.microservice=<pool>`, and adds required `podAntiAffinity` on `kubernetes.io/hostname` so each VPS runs at most one app pod of that service. When a service's pod CPU exceeds 60% of its 500m request (300m), HPA asks for a 2nd replica; it stays Pending (anti-affinity forbids sharing the first VPS), Cluster Autoscaler raises that pool's MachineDeployment 1 -> 2, and CAPA adds a second `t3.micro` for that service. Baseline: 3 service micro VPS + 1 `t3.small` platform node; max: 6 service micro VPS + platform (4 -> 7 workers). Rolling updates use maxSurge 0 / maxUnavailable 1 so the old pod frees the node first. Node scale-out has not yet been exercised live.
+Cluster Autoscaler is installed by default in step 3 (open-source `kubernetes/autoscaler` on the manager; opt out with `--without-cluster-autoscaler`). To reinstall it or refresh its workload-kubeconfig Secret after rotating the kubeconfig, run `bash infra/aws/scripts/install-cluster-autoscaler.sh`. Requires the workload kubeconfig from step 2. The AWS overlay requests 750m CPU (1500m limit) and HPA max 4 for all three services (gateway/inventory/payments), pins each service's pods (and migration Job) to its own `t3.micro` pool via `nodeSelector: ecommerce.microservice=<pool>`, and has no required `podAntiAffinity`: two 750m pods fit on one `t3.micro` (2 x 750m = 1500m of 1750m usable), while a 3rd stays Pending (2250m > 1750m). The 2nd replica therefore packs onto the first VPS; at a 3rd replica Cluster Autoscaler raises that pool's MachineDeployment 1 -> 2 and CAPA adds a second `t3.micro`, where the 3rd and 4th pods schedule (2 per VPS). Baseline: 3 service micro VPS + 1 `t3.small` platform node; max: 6 service micro VPS + platform (4 -> 7 workers). Rolling updates use maxSurge 0 / maxUnavailable 1. This path was exercised live on 2026-12-17 for gateway and inventory (2->4 Pending, `TriggeredScaleUp` on the Pending pods, two new nodes, 4/4 ready pods per service, scale-in to 5 nodes); the payments HPA and the `DB_POOL_MAX` pool-cap retest are still outstanding.
 
 ### What each step does and what to expect
 
@@ -528,8 +528,13 @@ run.
    to v1.16, move to a CAPA release implementing the v1beta2 contract and switch the
    Cluster/KCP/MachineDeployment/KubeadmConfigTemplate manifests to v1beta2.
 7. **Cluster Autoscaler + two-pods-per-VPS** is installed by default (open-source,
-   on the manager). The earlier one-pod-per-VPS layout was exercised live on 2026-12-17;
-   the current two-pods-per-VPS revision has not yet been exercised live end to end. It
+   on the manager). The earlier one-pod-per-VPS layout was exercised live on 2026-12-17,
+   and the current two-pods-per-VPS revision was exercised live later the same day:
+   gateway 1->2 and inventory 1->2 packed on the first VPS, 2->4/2->3 Pending triggered
+   `TriggeredScaleUp`, two new `t3.micro` nodes joined (`ip-10-30-0-65` gateway,
+   `ip-10-30-0-47` inventory), all 4 pods per service became Ready, and scale-in returned
+   to the 5-node baseline. Payments HPA and the `DB_POOL_MAX` pool-cap retest are still
+   outstanding. It
    scales MachineDeployments only after HPA-scaled pods stay Pending. The AWS overlay
    uses 750m CPU requests / 1500m limits and HPA max 4 for each of gateway, inventory and
    payments (`payments-hpa.yaml` is AWS-only; base local keeps payments at 1). It pins
