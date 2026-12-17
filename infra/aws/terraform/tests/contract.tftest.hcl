@@ -80,9 +80,19 @@ mock_provider "aws" {
 mock_provider "local" {}
 
 variables {
-  admin_cidr         = "203.0.113.10/32"
-  budget_alert_email = "alerts@example.com"
-  enable_budget      = true
+  # Pin the values this contract test asserts so a developer's local
+  # terraform.tfvars (different key pair name, budget email, AZ override, etc.)
+  # does not change the expected defaults under test.
+  aws_region           = "ap-southeast-1"
+  admin_cidr           = "203.0.113.10/32"
+  availability_zones   = []
+  budget_alert_email   = "alerts@example.com"
+  budget_limit_usd     = "100"
+  create_key_pair      = false
+  enable_budget        = true
+  ssh_key_name         = "ec2-access-key-pair"
+  ssh_private_key_path = "~/.ssh/ec2-access-key-pair.pem"
+  ssh_public_key_path  = ""
 }
 
 run "defaults_contract" {
