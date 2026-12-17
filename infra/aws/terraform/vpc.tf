@@ -3,6 +3,14 @@
 
 data "aws_availability_zones" "available" {
   state = "available"
+
+  # Exclude Local Zones such as ap-southeast-1-mnl-1a: RDS and the CAPA Ubuntu
+  # AMIs are not guaranteed there. Standard regional AZs are opt-in-not-required.
+  # Override availability_zones in tfvars if you need specific AZs.
+  filter {
+    name   = "opt-in-status"
+    values = ["opt-in-not-required"]
+  }
 }
 
 resource "aws_vpc" "this" {

@@ -39,6 +39,8 @@ budget_limit_usd   = "100"
 github_pages_origin = "https://davidk4leido5.github.io"
 
 # --- Optional overrides (defaults shown) -------------------------------------
+# Standard regional AZs are selected automatically (Local Zones are excluded).
+# availability_zones = ["ap-southeast-1a", "ap-southeast-1b"]
 # cloudfront_price_class = "PriceClass_All"   # or PriceClass_200 / PriceClass_100
 # manager_k3s_version    = "v1.36.8+k3s1"
 # manager_helm_version   = "v3.22.2"

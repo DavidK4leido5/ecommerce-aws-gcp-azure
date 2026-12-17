@@ -149,6 +149,7 @@ Collect these before the apply:
 - A budget alert email (`budget_alert_email`; optional, empty skips the Budget).
 - Optionally a different `budget_limit_usd` (default `100`).
 - Optional instance sizing overrides (`manager_instance_type`, `rds_instance_class`). The CAPI worker and control-plane sizes live in `infra/aws/capi/templates/cluster.yaml.tpl`.
+- Optional `availability_zones` override. By default Terraform selects the region's standard AZs (opt-in-not-required), which excludes Local Zones such as `ap-southeast-1-mnl-1a` because RDS and CAPA AMIs are not guaranteed there. If you want specific AZs, set `availability_zones = ["ap-southeast-1a", "ap-southeast-1b"]`.
 
 ## 4. Phase 1: Terraform baseline (run on your laptop)
 
