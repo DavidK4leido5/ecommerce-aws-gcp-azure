@@ -56,6 +56,7 @@ All error responses are JSON `{ error, message }`. Successful shapes:
 - `GET /metrics` -> Prometheus text exposition (`prom-client`).
 - `GET /api/products` -> `{ products: [{ id, name, description, priceCents, currency, available, reserved }] }`.
   Products come from `gateway_db` in deterministic catalog order (seed `created_at`, then name, then id).
+  Catalog rows and their static JSON fields are cached in memory per gateway process; products are seed-only and immutable, so restart gateway pods after changing the catalog or re-seeding. An empty catalog is not cached. Every request still calls inventory `GetStock`, and stock is never cached.
   Stock is merged from inventory `GetStock`; missing stock items become `available: 0, reserved: 0`. Inventory failure -> `502 { error: 'INVENTORY_SERVICE_ERROR', message }`.
 - `POST /api/checkout` -> `201 { order }` on success, `200 { order }` on an idempotent replay.
 - `GET /api/orders/:id` -> `200 { order }`; missing, blank, or invalid id -> `404 { error: 'ORDER_NOT_FOUND', message }` (`/api/orders` and `/api/orders/` also return `ORDER_NOT_FOUND`).
