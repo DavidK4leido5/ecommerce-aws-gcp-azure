@@ -805,7 +805,8 @@ async function runOps(browser) {
           if (chips > 2) throw new Error(nodeName + ' shows ' + chips + ' app pods, expected at most 2 per VPS');
           if (chips > 0) {
             const label = oneLine(await card.locator('.ops-node-pods > .ops-node-pods-label').first().innerText().catch(() => ''));
-            const shown = /^App pods\s+(\d+)$/.exec(label);
+            // innerText reflects CSS text-transform: uppercase on the node label, so match case-insensitively.
+            const shown = /^App pods\s+(\d+)$/i.exec(label);
             if (!shown) throw new Error(nodeName + ' app pod label is ' + JSON.stringify(label));
             if (Number(shown[1]) !== chips) throw new Error(nodeName + ' label says ' + shown[1] + ' app pods but renders ' + chips);
           }
