@@ -20,7 +20,13 @@ infra/aws/**/rendered/
 *.tfstate
 *.tfstate.*
 *.tfplan
+tfplan
 *.tfvars
 !*.tfvars.example
 crash.log
 *.pem
+
+# Local Terraform wrapper/plan and personal command notes (not part of the project)
+/infra/aws/terraform/terraform
+/infra/aws/terraform/terraform.exe
+/cmds.txt
