@@ -1,9 +1,14 @@
 # Cluster API v1.15.0 + CAPA v2.13.1 self-managed workload cluster on the existing Terraform VPC.
 # Rendered by infra/aws/capi/render-cluster.sh (envsubst); do not apply this .tpl directly.
 # All workload-cluster CAPI objects live in namespace "capi" on the manager K3s cluster.
-# Control plane is reached through the manager EIP:6443 (HAProxy) using MANAGER_PUBLIC_DNS;
-# every workload node resolves that DNS name to MANAGER_PRIVATE_IP via /etc/hosts so
-# node<->manager traffic stays inside the VPC.
+# Control-plane API endpoint: CAPA-managed internal classic ELB in the existing public
+# subnets (scheme: internal, so the API is only reachable inside the VPC). CAPA's
+# kubeadm control plane cannot run with loadBalancerType=disabled (machines fail with
+# "APIServer ELB not available" / "unknown load balancer type disabled"), so the ELB is
+# required; it reuses WORKLOAD_SECURITY_GROUP_ID via securityGroupOverrides. The
+# manager EIP HAProxy still provides public ingress on :443/:80 and an admin :6443 path.
+# Every workload node also resolves MANAGER_PUBLIC_DNS to MANAGER_PRIVATE_IP via
+# /etc/hosts so the admin HAProxy :6443 path and certSAN stay inside the VPC.
 ---
 apiVersion: v1
 kind: Namespace
@@ -28,10 +33,9 @@ spec:
     services:
       cidrBlocks:
         - 10.96.0.0/12
-  # Explicit endpoint: HAProxy on the manager (port 6443) forwards to the control-plane node.
-  controlPlaneEndpoint:
-    host: ${MANAGER_PUBLIC_DNS}
-    port: 6443
+  # No controlPlaneEndpoint here: CAPA creates the internal API-server ELB, writes its
+  # DNS name to AWSCluster.spec.controlPlaneEndpoint, and the CAPI Cluster controller
+  # copies it into this Cluster. KCP/workers then use the ELB endpoint for kubeadm.
   controlPlaneRef:
     apiVersion: controlplane.cluster.x-k8s.io/v1beta1
     kind: KubeadmControlPlane
@@ -41,11 +45,11 @@ spec:
     kind: AWSCluster
     name: ecommerce-workload
 ---
-# Existing VPC/subnets + Terraform workload SG. loadBalancerType=disabled tells CAPA not
-# to create an ELB/Network Load Balancer; the external endpoint above is used instead.
-# securityGroupOverrides redirects every CAPA security-group role to the single Terraform
-# WORKLOAD_SECURITY_GROUP_ID, so CAPA creates zero security groups and attaches that SG
-# to all control-plane and worker machines.
+# Existing VPC/subnets + Terraform workload SG. CAPA creates one internal classic ELB
+# for the API server (required by CAPA's kubeadm control plane). securityGroupOverrides
+# redirects every CAPA security-group role (including apiserver-lb/lb) to the single
+# Terraform WORKLOAD_SECURITY_GROUP_ID, so CAPA creates zero security groups and the
+# ELB + all machines share that SG (6443 stays private to the VPC/admin_cidr).
 apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
 kind: AWSCluster
 metadata:
@@ -56,11 +60,12 @@ metadata:
 spec:
   region: ${AWS_REGION}
   sshKeyName: ${SSH_KEY_NAME}
-  controlPlaneEndpoint:
-    host: ${MANAGER_PUBLIC_DNS}
-    port: 6443
+  # Internal classic ELB for the API server. Required for CAPA's kubeadm control plane:
+  # a disabled LB only works with externally managed control planes. The ELB lives in
+  # the two public subnets and reuses the workload SG (no 6443 ingress from 0.0.0.0/0).
   controlPlaneLoadBalancer:
-    loadBalancerType: disabled
+    loadBalancerType: classic
+    scheme: internal
   imageLookupFormat: "capa-ami-{{.BaseOS}}-?{{.K8sVersion}}-*"
   imageLookupOrg: "819546954734"
   imageLookupBaseOS: ubuntu-24.04
