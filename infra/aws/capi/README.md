@@ -175,11 +175,12 @@ API contract with Terraform (already implemented by aws-infra-dev, verify before
   `/var/www/certbot`) and returns a `301` to `https://API_HOSTNAME<request-uri>` for all
   other paths. `:6443` is unchanged. A temporary self-signed certificate is installed
   at boot until certbot issues the LE certificate; certbot runs synchronously in manager
-  bootstrap with retries, and the installed deploy hook
+  bootstrap with retries, and the deploy hook
   `/etc/letsencrypt/renewal-hooks/deploy/haproxy-api-cert.sh` (from
   `infra/aws/terraform/files/haproxy-cert-deploy.sh`) combines
-  `fullchain.pem` + `privkey.pem` into `api.pem`, validates HAProxy and reloads it on
-  issuance and renewals (`certbot.timer`). Bootstrap never fails cloud-init on ACME
+  `fullchain.pem` + `privkey.pem` into `api.pem`, validates HAProxy and reloads it.
+  Bootstrap invokes the hook explicitly after `certbot certonly` succeeds (directory
+  hooks are only run automatically by `certbot renew`, i.e. `certbot.timer`). Bootstrap never fails cloud-init on ACME
   errors: if DNS/port 80 are wrong it logs a `WARN` and keeps the self-signed cert.
   Logs: `/var/log/ecommerce-bootstrap.log`, `/var/log/letsencrypt/letsencrypt.log`.
   Re-run idempotently with `sudo /usr/local/sbin/ecommerce-manager-bootstrap.sh`.

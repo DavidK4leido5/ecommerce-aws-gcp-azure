@@ -249,7 +249,14 @@ issue_le_certificate() {
     log "requesting Let's Encrypt certificate for $API_HOSTNAME (attempt $i/$attempts; contact email $ACME_EMAIL)"
     if certbot certonly --webroot --webroot-path "$ACME_WEBROOT" --domain "$API_HOSTNAME" \
       --email "$ACME_EMAIL" --agree-tos --non-interactive --no-eff-email --keep-until-expiring; then
-      log "certbot succeeded; the deploy hook installed the certificate bundle and reloaded HAProxy"
+      # Directory hooks under /etc/letsencrypt/renewal-hooks/deploy/ are run by
+      # 'certbot renew', not by the initial 'certbot certonly' invocation, so run
+      # the deploy hook explicitly here to install the bundle and reload HAProxy.
+      if RENEWED_LINEAGE="$LE_LINEAGE" "$DEPLOY_HOOK"; then
+        log "certbot succeeded; the deploy hook installed the certificate bundle and reloaded HAProxy"
+      else
+        log "WARN: certbot issued the certificate but the deploy hook failed; HAProxy still serves the temporary self-signed certificate. Fix and re-run: sudo $DEPLOY_HOOK; sudo systemctl reload haproxy"
+      fi
       return 0
     fi
     log "WARN: certbot attempt $i failed (see /var/log/letsencrypt/letsencrypt.log)"
@@ -264,7 +271,9 @@ issue_le_certificate
 
 # Ubuntu's certbot package ships certbot.timer (renewals twice daily; deploy hook
 # runs automatically after each renewal).
-if systemctl list-unit-files 2>/dev/null | grep -q '^certbot\.timer'; then
+# Use 'systemctl cat' rather than 'list-unit-files | grep -q': with pipefail on,
+# grep -q exits early and systemctl's SIGPIPE (141) would make the test fail.
+if systemctl cat certbot.timer >/dev/null 2>&1; then
   systemctl enable --now certbot.timer || log "WARN: could not enable certbot.timer"
 else
   log "WARN: certbot.timer unit not found; enable renewals manually (certbot renew via cron)"

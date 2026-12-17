@@ -315,8 +315,10 @@ runcmd:
   self-signed bundle instead of burning Let's Encrypt validation attempts.
 - Retries: up to 3 certbot attempts, 20 s apart. Usually issuance takes 10-60 s
   once port 80 is reachable.
-- On success, certbot runs the deploy hook
-  `/etc/letsencrypt/renewal-hooks/deploy/haproxy-api-cert.sh`, which:
+- On success, bootstrap runs the deploy hook explicitly
+  (`RENEWED_LINEAGE=... /etc/letsencrypt/renewal-hooks/deploy/haproxy-api-cert.sh`),
+  because `certbot certonly` does not execute global `renewal-hooks` directories;
+  those directory hooks are what `certbot renew` runs. The hook:
   concatenates `/etc/letsencrypt/live/<API_HOSTNAME>/{fullchain,privkey}.pem` into
   `/etc/haproxy/certs/api.pem` (0600, atomic rename), runs
   `haproxy -c -f /etc/haproxy/haproxy.cfg`, rolls back to the previous bundle if
@@ -324,9 +326,14 @@ runcmd:
   falls back to restart/start).
 - Renewal: Ubuntu's `certbot` package ships `certbot.timer` (runs twice daily
   with a random delay and a persistent schedule); bootstrap runs
-  `systemctl enable --now certbot.timer`. The deploy hook in the global
-  `renewal-hooks/deploy` directory runs after every renewal, so HAProxy picks up
-  the new certificate and reloads automatically.
+  `systemctl enable --now certbot.timer` (detected with `systemctl cat`, not
+  `list-unit-files | grep -q`, which falsely fails under `pipefail`). The deploy
+  hook in the global `renewal-hooks/deploy` directory runs after every renewal,
+  so HAProxy picks up the new certificate and reloads automatically.
+- If the deploy hook fails after issuance (or the log's `TLS bundle:` line still
+  shows `issuer=CN = <API_HOSTNAME>`), HAProxy keeps serving the temporary
+  self-signed certificate. Run the hook manually and reload:
+  `sudo RENEWED_LINEAGE=/etc/letsencrypt/live/$API_HOSTNAME /etc/letsencrypt/renewal-hooks/deploy/haproxy-api-cert.sh`.
 - If issuance fails (custom DNS not pointing at the EIP, port 80 blocked from
   the internet, sslip.io outage, Let's Encrypt rate limit, no outbound access),
   bootstrap does **not** fail cloud-init: HAProxy keeps serving the temporary
