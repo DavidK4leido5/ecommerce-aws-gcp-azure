@@ -72,6 +72,22 @@ rules:
       - get
       - update
       - patch
+  # CAPA infrastructure objects: the clusterapi cloud provider reads the AWSMachineTemplate
+  # referenced by each MachineDeployment when building its scale-up template node. Without
+  # read access to infrastructure.cluster.x-k8s.io it logs
+  #   Failed to watch ... awsmachinetemplates ... is forbidden
+  # and never scales a MachineDeployment even when pods stay Pending. Read-only; the
+  # autoscaler only patches cluster.x-k8s.io MachineDeployment scale subresources.
+  - apiGroups:
+      - infrastructure.cluster.x-k8s.io
+    resources:
+      - awsmachines
+      - awsmachinetemplates
+      - awsclusters
+    verbs:
+      - get
+      - list
+      - watch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

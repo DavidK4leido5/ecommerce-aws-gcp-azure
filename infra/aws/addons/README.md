@@ -96,10 +96,22 @@ The API is **self-hosted HTTPS directly on the manager** (no CDN):
   `registry.k8s.io/autoscaling/cluster-autoscaler:v1.35.3` from `kubernetes/autoscaler`
   (Apache-2.0). It calls the self-hosted CAPI/CAPA controllers, which call EC2 APIs to
   create/terminate the worker instances.
-* RBAC: ClusterRole `cluster-autoscaler-management` grants read on CAPI objects and
-  update/patch on MachineDeployments and their scale subresource. The workload kubeconfig
-  is the admin kubeconfig from `clusterctl get kubeconfig`, so no extra workload RBAC is
-  needed.
+* RBAC: ClusterRole `cluster-autoscaler-management` grants read on CAPI objects,
+  update/patch on MachineDeployments and their scale subresource, and read-only
+  `get`/`list`/`watch` on CAPA's `infrastructure.cluster.x-k8s.io` objects
+  (`awsmachines`, `awsmachinetemplates`, `awsclusters`). The infrastructure rule is
+  required: the clusterapi provider watches each MachineDeployment's
+  `AWSMachineTemplate` while building its scale-up template node. Without it the
+  autoscaler logs `Failed to watch ... awsmachinetemplates ... is forbidden` and never
+  adds a VPS, leaving the second HPA replica Pending on the first node. The workload
+  kubeconfig is the admin kubeconfig from `clusterctl get kubeconfig`, so no extra
+  workload RBAC is needed.
+  **Known live issue fixed:** on the first live run with the earlier manifest, this rule
+  was missing and Cluster Autoscaler never provisioned a node while gateway and inventory
+  pods stayed Pending. Apply the current manifest and restart the deployment
+  (`kubectl apply -f infra/aws/addons/cluster-autoscaler.yaml` on the manager, then
+  `kubectl -n cluster-autoscaler rollout restart deploy/cluster-autoscaler`) after
+  pulling this fix; a fresh `aws-up.sh` gets it automatically.
 * Node-group bounds come from annotations already present on the MachineDeployments in
   `infra/aws/capi/templates/cluster.yaml.tpl`:
   `cluster.x-k8s.io/cluster-api-autoscaler-node-group-min-size` / `-max-size`
