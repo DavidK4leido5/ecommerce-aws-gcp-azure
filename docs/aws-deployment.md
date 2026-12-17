@@ -452,7 +452,7 @@ Open `https://$API_HOSTNAME/ops/` in the browser (sign in with the generated cre
 - Logs are read live from current pods via the Kubernetes API; once a pod is removed on scale-in its logs are gone. There is no Loki, no log archive and no Grafana UI on AWS; the local kube-prometheus-stack remains for the Docker Desktop stack.
 - The platform node is a single `t3.small` (2 GiB) now hosting NGF data plane, NGF controller, CoreDNS, metrics-server and Prometheus. Watch its memory under load; trim Prometheus retention/limits if it gets tight.
 - The ops API uses the default `ecommerce` ServiceAccount with a read-only ClusterRole; all pods in that namespace technically share the token. Logs can contain customer emails/order details, so `/ops*` and `/api/ops*` must stay behind basic auth. For production, use a dedicated ServiceAccount and stronger auth.
-- This dashboard/Prometheus/auth path is statically validated, unit-tested and mocked only so far. Verify the in-cluster SA HTTPS calls, metrics-server and Prometheus payloads, log streaming, HAProxy 401/200 behavior, and platform memory on the next live `aws-up.sh`.
+- This dashboard/Prometheus/auth path is statically validated, unit-tested and mocked only so far. The React Pages workflow, CI and GHCR image build for commit `63e54b6` ran green on GitHub Actions on 2026-12-17 and the live GitHub Pages site serves the React bundle; the gateway image now contains the built SPA. Verify the in-cluster SA HTTPS calls, metrics-server and Prometheus payloads, log streaming, HAProxy 401/200 behavior, and platform memory on the next live `aws-up.sh`.
 
 ## 8. End-to-end verification checklist
 
