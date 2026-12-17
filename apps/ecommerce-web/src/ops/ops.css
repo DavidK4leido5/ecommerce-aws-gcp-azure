@@ -1670,6 +1670,13 @@ html:has(body.ops-body) {
   color: var(--ops-text-dim);
 }
 
+.ops-hpa-note {
+  font-size: 0.64rem;
+  line-height: 1.5;
+  color: var(--ops-text-dim);
+  text-wrap: pretty;
+}
+
 .ops-hpa-bar {
   position: relative;
   height: 5px;
@@ -1711,6 +1718,7 @@ html:has(body.ops-body) {
 .ops-pod-usage-head {
   display: flex;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
   font-family: var(--ops-mono);
   font-size: 0.54rem;

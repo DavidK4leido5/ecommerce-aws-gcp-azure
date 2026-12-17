@@ -18,7 +18,8 @@ kind: Kustomization
 # Dedicated micro VPS placement: each microservice's pods (and migration Job) carry a
 # nodeSelector for its own CAPI MachineDeployment pool (gateway/inventory/payments). The
 # pools' nodes get `ecommerce.microservice=<pool>` via kubelet --node-labels in
-# cluster.yaml.tpl, and each pool is a single t3.micro EC2 micro VPS at baseline.
+# cluster.yaml.tpl, and each pool is a single t3.micro EC2 micro VPS at baseline, sized
+# for two app pods.
 # Shared add-ons (NGF data plane/controller, metrics-server) are pinned to platform-md
 # via infra/aws/addons/*-values.yaml. Local Docker Desktop has no such labels and does not
 # use this overlay.
@@ -115,16 +116,21 @@ patches:
                   - name: PAYMENTS_GRPC_URL
                     value: dns:///payments-headless.ecommerce.svc.cluster.local:50051
 
-  # Dedicated VPS pools with ONE APP POD PER VPS (AWS only):
+  # Dedicated VPS pools with UP TO TWO APP PODS PER VPS (AWS only):
   #   - each service's pods run only on its own pool's nodes (nodeSelector), and
-  #   - a required podAntiAffinity on kubernetes.io/hostname stops a second replica of the
-  #     same microservice from sharing the first VPS.
-  # HPA adds a 2nd replica -> it stays Pending (anti-affinity blocks the only pool node) ->
-  # Cluster Autoscaler matches the pod's nodeSelector via the MachineDeployment capacity/
-  # labels annotations and raises that pool's replica count 1 -> 2 -> CAPA launches one more
-  # t3.micro, labelled with that service's pool, and the 2nd pod schedules there.
-  # Rolling updates use maxSurge 0 / maxUnavailable 1: with required anti-affinity and one
-  # node in the pool, maxSurge 1 would make the replacement pod Pending until CA adds a node.
+  #   - each pod requests 750m CPU (limit 1500m). A 2 vCPU t3.micro (2000m allocatable)
+  #     minus Calico's 250m DaemonSet request leaves 1750m for app pods: 2 x 750m = 1500m
+  #     fits, while a 3rd 750m pod does not (2250m + 250m > 2000m). There is no required
+  #     podAntiAffinity; CPU requests alone enforce at most 2 app pods per VPS.
+  # HPA 1 -> 2 packs the 2nd replica onto the first VPS with no new node. When HPA asks for
+  # more than 2 replicas (it may jump 1 -> 3/4 under high load), the extra pod(s) stay Pending
+  # (insufficient CPU requests) -> Cluster Autoscaler matches the pod's nodeSelector via the
+  # MachineDeployment capacity/labels annotations and raises that pool's replica count
+  # 1 -> 2 -> CAPA launches one more t3.micro, labelled with that service's pool, and the
+  # 3rd and 4th pods schedule there (2 per VPS) while the first VPS keeps its 2 pods.
+  # Rolling updates use maxSurge 0 / maxUnavailable 1: with 2 pods on a single-node pool,
+  # maxSurge 1 would create a 3rd Pending pod and trigger Cluster Autoscaler during a normal
+  # rollout, so keep maxSurge 0.
   - target:
       group: apps
       version: v1
@@ -136,16 +142,6 @@ patches:
         path: /spec/template/spec/nodeSelector
         value:
           ecommerce.microservice: gateway
-      - op: add
-        path: /spec/template/spec/affinity
-        value:
-          podAntiAffinity:
-            requiredDuringSchedulingIgnoredDuringExecution:
-              - labelSelector:
-                  matchLabels:
-                    app.kubernetes.io/part-of: ecommerce
-                    app.kubernetes.io/component: gateway
-                topologyKey: kubernetes.io/hostname
       - op: replace
         path: /spec/strategy/rollingUpdate/maxSurge
         value: 0
@@ -154,11 +150,13 @@ patches:
         value: 1
       - op: replace
         path: /spec/template/spec/containers/0/resources/requests/cpu
-        value: 500m
-      # A service pod owns its whole VPS (one app pod per t3.micro, 2 vCPU). The old 1000m
-      # limit capped the hot gateway/inventory pod at half the node while node CPU peaked at
-      # only ~52%, throttling p95 under load. 1500m leaves headroom for Node.js + gRPC + pg
-      # work and for DaemonSet pods; requests stay 500m so the HPA still targets 60% of 500m.
+        value: 750m
+      # Each service pod requests 750m CPU (limit 1500m), so two app pods fit a 2 vCPU
+      # t3.micro (2 x 750m = 1500m of 1750m usable after Calico's 250m request) and a 3rd
+      # 750m pod does not. The old 1000m limit capped the hot gateway/inventory pod at half
+      # the node while node CPU peaked at only ~52%, throttling p95 under load. 1500m leaves
+      # headroom for Node.js + gRPC + pg work and for DaemonSet pods; the HPA still targets
+      # 60% of the 750m request (450m per pod).
       - op: replace
         path: /spec/template/spec/containers/0/resources/limits/cpu
         value: 1500m
@@ -173,16 +171,6 @@ patches:
         path: /spec/template/spec/nodeSelector
         value:
           ecommerce.microservice: inventory
-      - op: add
-        path: /spec/template/spec/affinity
-        value:
-          podAntiAffinity:
-            requiredDuringSchedulingIgnoredDuringExecution:
-              - labelSelector:
-                  matchLabels:
-                    app.kubernetes.io/part-of: ecommerce
-                    app.kubernetes.io/component: inventory
-                topologyKey: kubernetes.io/hostname
       - op: replace
         path: /spec/strategy/rollingUpdate/maxSurge
         value: 0
@@ -191,7 +179,7 @@ patches:
         value: 1
       - op: replace
         path: /spec/template/spec/containers/0/resources/requests/cpu
-        value: 500m
+        value: 750m
       - op: replace
         path: /spec/template/spec/containers/0/resources/limits/cpu
         value: 1500m
@@ -206,16 +194,6 @@ patches:
         path: /spec/template/spec/nodeSelector
         value:
           ecommerce.microservice: payments
-      - op: add
-        path: /spec/template/spec/affinity
-        value:
-          podAntiAffinity:
-            requiredDuringSchedulingIgnoredDuringExecution:
-              - labelSelector:
-                  matchLabels:
-                    app.kubernetes.io/part-of: ecommerce
-                    app.kubernetes.io/component: payments
-                topologyKey: kubernetes.io/hostname
       - op: replace
         path: /spec/strategy/rollingUpdate/maxSurge
         value: 0
@@ -224,13 +202,13 @@ patches:
         value: 1
       - op: replace
         path: /spec/template/spec/containers/0/resources/requests/cpu
-        value: 500m
+        value: 750m
       - op: replace
         path: /spec/template/spec/containers/0/resources/limits/cpu
         value: 1500m
 
   # Migration Jobs are pinned to the same pool as their microservice (transient one-shot pods;
-  # the anti-affinity rule applies to the long-running Deployment pods).
+  # HPA placement and capacity accounting apply to the long-running Deployment pods).
   - target:
       group: batch
       version: v1
@@ -266,14 +244,18 @@ patches:
           ecommerce.microservice: payments
 
   # Per-VPS HPA sizing (AWS only; local base keeps 100m requests, gateway max 2, inventory max 3,
-  # payments fixed at 1). Each service pod requests 500m CPU and limits 1500m on a 2 vCPU
-  # t3.micro; gateway and
-  # inventory HPA targets stay at 60% of request (300m) from base, payments-hpa.yaml matches.
-  # With one app pod per VPS:
-  #   - a service at baseline has 1 pod on 1 micro VPS; HPA sees CPU > 300m and asks for 2;
-  #   - the 2nd pod stays Pending because required anti-affinity forbids sharing that VPS;
-  #   - Cluster Autoscaler grows that service's pool 1 -> 2 (max-size 2), CAPA adds a t3.micro;
-  #   - each service is capped at 2 replicas / 2 micro VPS for now (cost ceiling; see docs).
+  # payments fixed at 1). Each service pod requests 750m CPU and limits 1500m on a 2 vCPU
+  # t3.micro; gateway and inventory HPA targets stay at 60% of request (450m) from base,
+  # payments-hpa.yaml matches.
+  # With two app pods per VPS:
+  #   - a service at baseline has 1 pod on 1 micro VPS; HPA sees CPU above the 60% target
+  #     (450m) and asks for more replicas;
+  #   - the 2nd pod packs onto the same VPS (2 x 750m = 1500m <= 1750m usable), no new node;
+  #   - if CPU stays high and HPA asks for more than 2 replicas (3rd/4th; it may jump there
+  #     directly), the extra pod stays Pending (2250m > 1750m for the 3rd) -> Cluster
+  #     Autoscaler grows that service's pool 1 -> 2 (max-size 2), CAPA adds a t3.micro;
+  #   - the 3rd and 4th replicas schedule on the new VPS (2 per VPS), so each service is
+  #     capped at 4 replicas / 2 micro VPS for now (cost ceiling; see docs).
   # Baseline: 3 service micro VPS + 1 platform t3.small. Max: 6 service micro VPS + platform.
   - target:
       group: autoscaling
@@ -284,7 +266,7 @@ patches:
     patch: |-
       - op: replace
         path: /spec/maxReplicas
-        value: 2
+        value: 4
   - target:
       group: autoscaling
       version: v2
@@ -294,4 +276,4 @@ patches:
     patch: |-
       - op: replace
         path: /spec/maxReplicas
-        value: 2
+        value: 4

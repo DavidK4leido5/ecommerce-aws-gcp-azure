@@ -11,6 +11,7 @@ import {
   formatClock,
   formatMetricValue,
   latestValue,
+  PODS_PER_VPS,
 } from './derive';
 import type { CpuSample, MetricPoint, OpsMetricSeries, OpsMetricsResponse, ServiceName } from './types';
 
@@ -356,10 +357,10 @@ export function CpuSparkline({
     .join(' ');
   const lastPoint = segment.length > 0 ? segment[segment.length - 1] : null;
 
-  let summary = `${service} HPA average CPU trail across ready pods, ${recent.length} of ${totalSlots} samples`;
+  let summary = `${service} HPA average CPU trail: mean of each pod's CPU usage divided by its CPU request, ${recent.length} of ${totalSlots} samples`;
   if (lastValue !== null) summary += `, latest ${Math.round(lastValue)} percent`;
   if (target !== null) summary += `, target ${target} percent`;
-  summary += '.';
+  summary += `. Up to ${PODS_PER_VPS} pods per VPS; a 3rd replica triggers a new VPS.`;
 
   return (
     <div className={`ops-spark ops-spark--${service}`}>

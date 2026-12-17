@@ -3,7 +3,13 @@ import { Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { Transport, type MicroserviceOptions } from '@nestjs/microservices';
 import type { NestExpressApplication } from '@nestjs/platform-express';
-import { GRPC_LOADER_OPTIONS, PAYMENTS_PACKAGE, PAYMENTS_PROTO, protoPath } from '@ecommerce/contracts';
+import {
+  GRPC_LOADER_OPTIONS,
+  GRPC_SERVER_CHANNEL_OPTIONS,
+  PAYMENTS_PACKAGE,
+  PAYMENTS_PROTO,
+  protoPath,
+} from '@ecommerce/contracts';
 import { AppModule } from './app.module';
 import { APP_CONFIG, type AppConfig } from './config';
 
@@ -18,6 +24,7 @@ async function bootstrap(): Promise<void> {
       protoPath: protoPath(PAYMENTS_PROTO),
       url: `0.0.0.0:${config.grpcPort}`,
       loader: GRPC_LOADER_OPTIONS,
+      channelOptions: GRPC_SERVER_CHANNEL_OPTIONS,
     },
   });
   app.enableShutdownHooks();

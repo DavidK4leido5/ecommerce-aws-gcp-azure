@@ -234,9 +234,14 @@ Write-Host '=== waiting for watcher (scale-in back to baseline) ===' -Foreground
 Start-Sleep -Seconds 8
 $watchText = ''
 if (Test-Path -LiteralPath $watchLog) { $watchText = Get-Content -LiteralPath $watchLog -Raw -ErrorAction SilentlyContinue }
-$scaleOutSeen = $watchText -match 'NODE \+|PODS .* -> 2|HPA .* -> 2/2|EVENT \[ScalingReplicaSet\]'
+# Node scale-out requires a new VPS: NODE +, or pod/HPA counts above 2 (the 3rd/4th replica
+# stays Pending while Cluster Autoscaler adds a node). HPA -> 2/2 and PODS -> 2 now mean
+# two pods packed on the first VPS and add no node, so they are not scale-out. Cluster
+# Autoscaler's TriggeredScaleUp event lives on the manager cluster, not the workload event
+# feed read by the watcher, so it cannot be detected here.
+$scaleOutSeen = $watchText -match 'NODE \+|PODS .* -> (?:3|4)|HPA .* -> \d+/[34]'
 if (-not $scaleOutSeen) {
-    Write-Host '[orchestrator] No scale-out lines seen in the watcher log yet; asking watcher to stop after a short settle so teardown is not delayed.'
+    Write-Host '[orchestrator] No node scale-out lines (NODE + or pods/HPA above 2) seen in the watcher log; asking watcher to stop after a short settle so teardown is not delayed. If the HPA only reached 2 replicas, that packs two pods on one VPS; rerun with a higher -PeakVus (for example 240) to exercise a new VPS.'
     Set-Content -LiteralPath $stopFile -Value 'stop' -Encoding ASCII
     $null = Wait-Job -Job $watchJob -Timeout 45
 } else {
@@ -274,6 +279,9 @@ if (Test-Path -LiteralPath $watchJson) {
         Write-Host ''
         Write-Host ("Watcher evidence: " + $watchJson)
         Write-Host ("  timeline changes: " + $changes.Count + " (NODE +: " + $nodeAdded + ", NODE -: " + $nodeRemoved + "), snapshots: " + @($evidence.snapshots).Count)
+        if ($nodeAdded -eq 0) {
+            Write-Host '  [WARN] No NODE + recorded: replicas may have packed onto the existing VPS only (healthy 2-pods/VPS state, not a node scale-out). To exercise Cluster Autoscaler, rerun with a higher -PeakVus (for example 240) or lower -ThinkTimeMs.' -ForegroundColor Yellow
+        }
         $finalNodeText = ($evidence.final.nodeCounts.PSObject.Properties | ForEach-Object { $_.Name + '=' + $_.Value }) -join ', '
         $finalPodText = ($evidence.final.podCounts.PSObject.Properties | ForEach-Object { $_.Name + '=' + $_.Value }) -join ', '
         Write-Host ("  final nodes: " + $finalNodeText + "; final app pods: " + $finalPodText)

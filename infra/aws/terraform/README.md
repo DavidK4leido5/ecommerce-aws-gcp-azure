@@ -8,8 +8,8 @@ managed TLS front door: the manager terminates TLS on `:443` for the API
 hostname, serves the ACME HTTP-01 challenge on `:80`, and passes the workload
 Kubernetes API through on `:6443`, and protects `/ops*` and `/api/ops*` with HTTP Basic
 Auth. The CAPI/CAPA workload cluster (one kubeadm control plane plus dedicated VPS pools:
-`t3.micro` gateway/inventory/payments micro VPS with one app pod each, and a `t3.small`
-platform node for NGF/CoreDNS/metrics-server/Prometheus) is created by the manifests in
+`t3.micro` gateway/inventory/payments micro VPS with up to two app pods each (750m CPU
+request per pod), and a `t3.small` platform node for NGF/CoreDNS/metrics-server/Prometheus) is created by the manifests in
 `infra/aws/capi` using the outputs produced here.
 
 **The user runs all AWS provisioning.** This module was written and validated
@@ -48,7 +48,7 @@ this revision).
           +--------v--------------------------------------------------v-------v-------+
           |  CAPI/CAPA workload cluster (created by capi-dev, infra/aws/capi)         |
           |  1x control plane t3.small x86_64 (kubeadm, :6443)                        |
-          |  dedicated VPS pools, one app pod per micro VPS (required anti-affinity): |
+          |  dedicated VPS pools, up to two app pods per micro VPS (750m CPU request): |
           |    service pools t3.micro x86_64: gateway-md 1-2 | inventory-md 1-2 |      |
           |                                  payments-md 1-2                           |
           |    platform pool t3.small 1-1: NGF controller/data plane, CoreDNS,        |
@@ -514,7 +514,7 @@ verify in the AWS Pricing Calculator before applying.
 | CloudWatch/budget/data transfer | minimal for a demo | ~$0.00-2.00 |
 | **Total full stack** | | **~USD 150-155 / month** |
 
-That total assumes the baseline 4 workers: 3 service micro VPS (`t3.micro`) + 1 platform node (`t3.small`). One app pod runs per service micro VPS (required anti-affinity). Cluster Autoscaler (installed by default on the manager; see `infra/aws/addons/README.md`) can grow each service pool from 1 to 2 nodes while it is under load: `gateway-md`, `inventory-md`, `payments-md` 1-2; `platform-md` 1-1. Each extra micro VPS adds roughly USD 14/month on demand while it exists (EC2 ~$8.32, 20 GB gp3 EBS ~$1.92, public IPv4 ~$3.65). At full scale-out (3 -> 6 service micro VPS + platform = 7 workers, +3 micro VPS) the cluster costs roughly USD 190-195/month. Scale-in returns to the baseline after load stops.
+That total assumes the baseline 4 workers: 3 service micro VPS (`t3.micro`) + 1 platform node (`t3.small`). Up to two app pods run per service micro VPS (2 x 750m CPU requests = 1500m of the 1750m usable after Calico's 250m request), so HPA 1->2 packs both pods on the first VPS with no new node; HPA max is 4 for each service. Cluster Autoscaler (installed by default on the manager; see `infra/aws/addons/README.md`) grows a service pool from 1 to 2 nodes only when a 3rd replica stays Pending on CPU requests: `gateway-md`, `inventory-md`, `payments-md` 1-2; `platform-md` 1-1. Each extra micro VPS adds roughly USD 14/month on demand while it exists (EC2 ~$8.32, 20 GB gp3 EBS ~$1.92, public IPv4 ~$3.65). At full scale-out (3 -> 6 service micro VPS + platform = 7 workers, +3 micro VPS) the cluster costs roughly USD 190-195/month. Scale-in returns to the baseline after load stops.
 
 Budget: default `budget_limit_usd = "100"` with alerts at 80% actual and 100%
 forecasted. The full stack is roughly 150-155/month on-demand (about 190-195 fully

@@ -37,7 +37,7 @@ Snapshot of the workload cluster. Read from the Kubernetes API (in-cluster Servi
       "restarts": 0,
       "cpuMilli": 35,
       "memoryMi": 95,
-      "requests": { "cpuMilli": 500, "memoryMi": 128 },
+      "requests": { "cpuMilli": 750, "memoryMi": 128 },
       "limits": { "cpuMilli": 1500, "memoryMi": 512 }
     }
   ],
@@ -48,7 +48,7 @@ Snapshot of the workload cluster. Read from the Kubernetes API (in-cluster Servi
       "currentReplicas": 1,
       "desiredReplicas": 1,
       "minReplicas": 1,
-      "maxReplicas": 2,
+      "maxReplicas": 4,
       "targetCpuUtilization": 60,
       "currentCpuUtilization": 18
     }

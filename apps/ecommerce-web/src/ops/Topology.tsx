@@ -11,6 +11,7 @@ import {
   formatCpuMilli,
   formatMemoryMi,
   nodeMeterPct,
+  PODS_PER_VPS,
   podsOnNode,
   shortPodName,
   type PoolView,
@@ -202,7 +203,7 @@ function TopologyBoard({
             </p>
           </div>
           <p className="ops-cluster-hint">
-            Control plane stays off the request path <span aria-hidden="true">·</span> one app pod per VPS
+            Control plane stays off the request path <span aria-hidden="true">·</span> up to {PODS_PER_VPS} app pods per VPS
           </p>
         </header>
 
@@ -369,10 +370,10 @@ function PodUsageRows({ pods }: { pods: readonly OpsPod[] }) {
   const rows = pods.filter((pod) => pod.service !== 'ingress' && pod.service !== 'other');
   if (rows.length === 0) return null;
   return (
-    <div className="ops-pod-usage" aria-label="Per-pod CPU and memory, one pod per VPS">
+    <div className="ops-pod-usage" aria-label={`Per-pod CPU and memory, up to ${PODS_PER_VPS} pods per VPS`}>
       <div className="ops-pod-usage-head">
         <span>Per-pod CPU / memory</span>
-        <span>1 pod = 1 VPS</span>
+        <span>up to {PODS_PER_VPS} pods / VPS</span>
       </div>
       {rows.map((pod) => {
         const cpuPct = podCpuPercent(pod);
@@ -662,6 +663,7 @@ function ServicePoolCard({
   const hpaCpu = hpa?.currentCpuUtilization ?? null;
   const target = hpa?.targetCpuUtilization ?? null;
   const targetPct = target !== null && target > 0 ? clampPct(target) : null;
+  const podCpuRequest = pods.find((pod) => (pod.requests?.cpuMilli ?? 0) > 0)?.requests?.cpuMilli ?? null;
 
   return (
     <article
@@ -682,7 +684,7 @@ function ServicePoolCard({
           )}
         </div>
         <p className="ops-pool-sub">
-          One pod per VPS <span aria-hidden="true">·</span> {hpa ? `HPA ${hpa.name}` : 'no HPA reported'}
+          Up to {PODS_PER_VPS} app pods per VPS <span aria-hidden="true">·</span> {hpa ? `HPA ${hpa.name}` : 'no HPA reported'}
         </p>
       </header>
 
@@ -722,6 +724,7 @@ function ServicePoolCard({
               className="ops-hpa-bar"
               role="meter"
               aria-label={`${service} HPA average CPU across pods`}
+              aria-describedby={`ops-hpa-note-${service}`}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={Math.round(clampPct(hpaCpu))}
@@ -731,6 +734,13 @@ function ServicePoolCard({
               {targetPct !== null && <span className="ops-hpa-bar-target" style={{ left: `${targetPct}%` }} />}
             </div>
           )}
+          <p className="ops-hpa-note" id={`ops-hpa-note-${service}`}>
+            HPA avg CPU = mean of each pod&apos;s CPU usage divided by its CPU request
+            {podCpuRequest === null ? '' : ` (${formatCpuMilli(podCpuRequest)} per pod)`}, target{' '}
+            {target === null ? '-' : `${Math.round(target)}%`}. Up to {PODS_PER_VPS} pods share a VPS: a 1 to 2 replica
+            increase fits on the existing VPS, a 3rd replica (Pending) triggers a new VPS, and max {hpa.maxReplicas}{' '}
+            replicas = {Math.ceil(hpa.maxReplicas / PODS_PER_VPS)} VPS.
+          </p>
           <PodUsageRows pods={pods} />
           <CpuSparkline samples={cpuSamples} target={target} service={service} />
         </div>

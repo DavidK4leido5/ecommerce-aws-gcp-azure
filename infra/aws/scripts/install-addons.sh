@@ -152,6 +152,6 @@ log "  NGINX Gateway Fabric : ${NGF_CHART_VERSION} (NodePort 30080, NGF_NAMESPAC
 log "  metrics-server       : chart ${METRICS_SERVER_CHART_VERSION}"
 log "  Prometheus           : quay.io/prometheus/prometheus:v3.17.0 in namespace observability (platform node)"
 if [ "${WITH_AUTOSCALER}" -eq 1 ]; then
-  log "  Cluster Autoscaler   : v1.35.3 on the manager cluster (pools gateway-md 1-2, inventory-md 1-2, payments-md 1-2, platform-md 1-1; 1 app pod per micro VPS)"
+  log "  Cluster Autoscaler   : v1.35.3 on the manager cluster (pools gateway-md 1-2, inventory-md 1-2, payments-md 1-2, platform-md 1-1; up to 2 app pods per micro VPS, HPA max 4)"
 fi
 log "Next: infra/aws/scripts/init-rds.sh"

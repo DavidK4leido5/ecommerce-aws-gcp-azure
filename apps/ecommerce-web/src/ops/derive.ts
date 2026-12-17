@@ -28,6 +28,8 @@ export const MAX_ACTIVITY_EVENTS = 20;
 export const MAX_CPU_SAMPLES = 30;
 export const NEW_NODE_HIGHLIGHT_MS = 5_000;
 export const STALE_AFTER_MS = 10_000;
+/** AWS capacity model: up to two app pods share one service VPS. */
+export const PODS_PER_VPS = 2;
 
 export function isAppService(value: string): value is ServiceName {
   return (APP_SERVICES as readonly string[]).includes(value);
@@ -163,8 +165,8 @@ export function buildKpis(overview: OpsOverview | null, metrics: OpsMetricsRespo
   const running = appPods.filter((pod) => pod.phase === 'Running');
   const ready = running.filter((pod) => pod.ready);
   const hpas = overview?.hpas ?? [];
-  const minSum = hpas.reduce((sum, hpa) => sum + hpa.minReplicas, 0);
-  const maxSum = hpas.reduce((sum, hpa) => sum + hpa.maxReplicas, 0);
+  const minVps = hpas.reduce((sum, hpa) => sum + Math.ceil(hpa.minReplicas / PODS_PER_VPS), 0);
+  const maxVps = hpas.reduce((sum, hpa) => sum + Math.ceil(hpa.maxReplicas / PODS_PER_VPS), 0);
   const serviceVps = overview ? nodeCounts.gateway + nodeCounts.inventory + nodeCounts.payments : null;
 
   return {
@@ -174,8 +176,8 @@ export function buildKpis(overview: OpsOverview | null, metrics: OpsMetricsRespo
     metricsAvailable,
     serviceVps,
     nodeCounts,
-    vpsBaseline: minSum > 0 ? minSum : 3,
-    vpsMax: maxSum > 0 ? maxSum : 6,
+    vpsBaseline: minVps > 0 ? minVps : 3,
+    vpsMax: maxVps > 0 ? maxVps : 6,
     runningPods: overview ? running.length : null,
     readyPods: overview ? ready.length : null,
     totalAppPods: overview ? appPods.length : null,
@@ -257,10 +259,7 @@ export function buildPools(overview: OpsOverview): PoolView[] {
     }
     if (!scalingLabel && nodes.length > 1) scalingLabel = `Scaled out · ${nodes.length} VPS`;
 
-    const perVpsLabel =
-      nodes.length > 0 && pods.length > 0 && pods.length <= nodes.length
-        ? '1 pod / VPS'
-        : `${plural(pods.length, 'pod')} / ${nodes.length} VPS`;
+    const perVpsLabel = `up to ${PODS_PER_VPS} pods / VPS`;
     const autoscaling = (hpa !== null && hpa.desiredReplicas > runningPods) || nodes.length > 1;
 
     return {

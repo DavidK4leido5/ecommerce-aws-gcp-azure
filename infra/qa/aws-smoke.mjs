@@ -338,25 +338,40 @@ async function run() {
     check('overview: metrics-server CPU/memory present for every node', nodes.length > 0 && missingUsage.length === 0, missingUsage.length ? 'missing for ' + missingUsage.map((n) => n.name).join(', ') : nodes.length + ' nodes');
 
     const appPods = pods.filter((p) => APP_SERVICES.includes(p.service));
+    const podsPerNode = new Map();
+    for (const p of appPods) {
+      if (p.node) podsPerNode.set(p.node, (podsPerNode.get(p.node) || 0) + 1);
+    }
+    const crowdedNodes = [...podsPerNode].filter(([, count]) => count > 2);
+    const hpaByService = new Map(hpas.map((h) => [h.service, h]));
     const serviceReports = [];
     let podsOk = true;
     for (const service of APP_SERVICES) {
       const list = appPods.filter((p) => p.service === service);
-      const running = list.length > 0 && list.every((p) => p.phase === 'Running' && p.ready === true);
+      const hpa = hpaByService.get(service);
+      // A Pending pod with no node is legitimate while the HPA is asking for more than
+      // 2 replicas: two pods fill the first VPS and Cluster Autoscaler is adding a second.
+      const scaleOutInProgress = Boolean(hpa) && (hpa.desiredReplicas > 2 || hpa.currentReplicas > 2);
+      const pendingScaleOut = (p) => scaleOutInProgress && p.phase === 'Pending' && !p.node;
+      const running = list.some((p) => p.phase === 'Running' && p.ready === true) &&
+        list.every((p) => (p.phase === 'Running' && p.ready === true) || pendingScaleOut(p));
       const placed = list.every((p) => {
+        if (pendingScaleOut(p)) return true;
         const node = nodeByName.get(p.node);
         return Boolean(node) && node.pool === service;
       });
-      const distinctNodes = new Set(list.map((p) => p.node)).size;
-      const distinctOk = list.length === 0 || distinctNodes >= list.length;
-      serviceReports.push(service + '=' + list.length + 'pod/' + new Set(list.map((p) => p.node)).size + 'vps');
-      if (!running || !placed || !distinctOk) podsOk = false;
+      const pendingCount = list.filter(pendingScaleOut).length;
+      serviceReports.push(
+        service + '=' + list.length + 'pod/' + new Set(list.filter((p) => p.node).map((p) => p.node)).size + 'vps' +
+        (pendingCount ? ' (' + pendingCount + ' Pending scale-out)' : ''),
+      );
+      if (!running || !placed) podsOk = false;
     }
     check('overview: gateway, inventory and payments each have Running Ready pods', appPods.length >= 3 && podsOk, serviceReports.join(', '));
     check(
-      'overview: one app pod per VPS and each pod sits in its service pool (anti-affinity)',
-      appPods.length >= 3 && podsOk,
-      serviceReports.join(', '),
+      'overview: up to 2 app pods per VPS and each pod sits in its service pool',
+      appPods.length >= 3 && podsOk && crowdedNodes.length === 0,
+      serviceReports.join(', ') + (crowdedNodes.length ? '; >2 app pods on ' + crowdedNodes.map(([node, count]) => node + '=' + count).join(', ') : ''),
     );
     const ingressPods = pods.filter((p) => p.service === 'ingress');
     const ingressReady = ingressPods.filter((p) => p.phase === 'Running' && p.ready === true);
@@ -370,13 +385,13 @@ async function run() {
         hpaIssues.push(name + ' missing');
         continue;
       }
-      if (hpa.maxReplicas !== 2) hpaIssues.push(name + ' max=' + hpa.maxReplicas + ' (expected 2)');
+      if (hpa.maxReplicas !== 4) hpaIssues.push(name + ' max=' + hpa.maxReplicas + ' (expected 4)');
       if (hpa.targetCpuUtilization !== 60) hpaIssues.push(name + ' target=' + hpa.targetCpuUtilization + ' (expected 60)');
       if (!Number.isFinite(hpa.currentReplicas) || !Number.isFinite(hpa.desiredReplicas) || hpa.currentReplicas < 1) {
         hpaIssues.push(name + ' replicas=' + hpa.currentReplicas + '/' + hpa.desiredReplicas);
       }
     }
-    check('overview: all three HPAs exist with min 1, max 2 and 60% CPU target', hpas.length === 3 && hpaIssues.length === 0, hpaIssues.length ? hpaIssues.join('; ') : summarizeReplicas(hpas));
+    check('overview: all three HPAs exist with min 1, max 4 and 60% CPU target', hpas.length === 3 && hpaIssues.length === 0, hpaIssues.length ? hpaIssues.join('; ') : summarizeReplicas(hpas));
 
     const depIssues = APP_SERVICES.filter((service) => {
       const dep = deployments.find((d) => d.service === service || d.name === service);

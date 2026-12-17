@@ -4,6 +4,7 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Transport, type MicroserviceOptions } from '@nestjs/microservices';
 import {
   GRPC_LOADER_OPTIONS,
+  GRPC_SERVER_CHANNEL_OPTIONS,
   INVENTORY_PACKAGE,
   INVENTORY_PROTO,
   protoPath,
@@ -37,6 +38,7 @@ async function bootstrap(): Promise<void> {
       package: INVENTORY_PACKAGE,
       protoPath: protoPath(INVENTORY_PROTO),
       loader: GRPC_LOADER_OPTIONS,
+      channelOptions: GRPC_SERVER_CHANNEL_OPTIONS,
     },
   });
 

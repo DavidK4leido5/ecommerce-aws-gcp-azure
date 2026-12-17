@@ -157,19 +157,26 @@ spec:
 #   payments-md  1-2  t3.micro  payments pods only   (nodeSelector ecommerce.microservice=payments)
 #   platform-md  1-1  t3.small  NGF + CoreDNS + metrics-server (nodeSelector ecommerce.microservice=platform)
 # KubeadmConfigTemplate joinConfiguration sets the node label via kubelet --node-labels;
-# the AWS overlay adds the matching nodeSelector to each Deployment/Job. It also adds a
-# required podAntiAffinity per microservice (topologyKey kubernetes.io/hostname) so each
-# app pod gets its own micro VPS: a second replica of payments/gateway/inventory cannot
-# share the first node and stays Pending. Rolling updates use maxSurge 0 / maxUnavailable 1
-# there so the old pod frees the node before the new one schedules (maxSurge 1 would
-# deadlock required anti-affinity on a one-pod-per-node pool).
+# the AWS overlay adds the matching nodeSelector to each Deployment/Job and sets each app
+# pod's CPU request to 750m (limit 1500m). A 2 vCPU t3.micro (2000m allocatable) minus
+# Calico's 250m DaemonSet request leaves 1750m for app pods: 2 x 750m = 1500m fits, while
+# a 3rd 750m pod does not (2250m + 250m > 2000m). There is no required podAntiAffinity;
+# CPU requests alone enforce at most 2 app pods per VPS. HPA 1 -> 2 packs the 2nd replica
+# onto the first VPS with no new node; when HPA asks for more than 2 replicas (it may jump
+# 1 -> 3/4 under high load), the extra pod stays Pending on CPU requests -> Cluster
+# Autoscaler raises that service's pool 1 -> 2 -> CAPA launches another t3.micro -> the
+# 3rd and 4th pods schedule there (2 per VPS). Rolling updates use
+# maxSurge 0 / maxUnavailable 1 so a single-node pool never creates a 3rd Pending pod
+# (maxSurge 1 would trigger Cluster Autoscaler during a normal rollout). Max cost ceiling
+# stays 2 VPS per service; baseline is 1 VPS per service.
 # Cluster Autoscaler (installed by default on the manager) reads the min/max +
 # capacity/labels annotations below: capacity.cluster-autoscaler.kubernetes.io/labels lets
 # its CAPI provider match a Pending pod's nodeSelector to the right pool; cpu/memory
-# approximate the capacity available to pods (2 vCPU minus Calico 250m; t3.micro 1 GiB
-# minus system reserve, t3.small 2 GiB minus add-on overhead). Without the labels
-# annotation, the CAPI provider's template node would only carry standard labels
-# (arch/os/zone) and nodeSelector-pinned pods would never trigger it.
+# approximate the capacity available to pods (2 vCPU minus Calico 250m = 1750m, enough
+# for 2 x 750m app pods but not a 3rd; t3.micro 1 GiB minus system reserve, t3.small 2 GiB
+# minus add-on overhead). Without the labels annotation, the CAPI provider's template node
+# would only carry standard labels (arch/os/zone) and nodeSelector-pinned pods would never
+# trigger it.
 # ---------------------------------------------------------------------------
 apiVersion: cluster.x-k8s.io/v1beta1
 kind: MachineDeployment
@@ -415,9 +422,9 @@ spec:
 # NGF data plane (NginxProxy pod nodeSelector), cert-generator Job, metrics-server (via
 # infra/aws/addons/{ngf,metrics-server}-values.yaml) and CoreDNS (pinned by
 # install-addons.sh) run here, so the three service micro VPS pools stay dedicated to their
-# microservice's single app pod (plus DaemonSets: Calico/kube-proxy). Platform carries all
-# inbound API traffic through NGF, so it gets 2 GiB and better t3 CPU credits instead of
-# 1 GiB; it is never autoscaled (max 1).
+# microservice's app pods (up to two per VPS; plus DaemonSets: Calico/kube-proxy). Platform
+# carries all inbound API traffic through NGF, so it gets 2 GiB and better t3 CPU credits
+# instead of 1 GiB; it is never autoscaled (max 1).
 apiVersion: cluster.x-k8s.io/v1beta1
 kind: MachineDeployment
 metadata:

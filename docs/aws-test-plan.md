@@ -23,10 +23,10 @@ Useful flags: `-SkipBrowser` (checks and load only), `-SkipLoad -SkipBrowser` (s
 | 1 | HAProxy Basic Auth protects `/ops*` and `/api/ops*` only; public storefront and API routes stay open | `aws-smoke.mjs`: 401 without or with wrong credentials, 200 with credentials, public 200/404 checks |
 | 2 | React storefront works from GitHub Pages against the new API origin, including CORS and one paid checkout | `aws-browser-check.mjs` storefront flow + `aws-smoke.mjs` Pages/CORS checks |
 | 3 | React ops dashboard works live behind Basic Auth with real topology, metrics, logs and events | `aws-browser-check.mjs` ops flow; `aws-smoke.mjs` `/api/ops/*` checks |
-| 4 | `/api/ops/overview` matches the real cluster: pools, t3.micro service VPS, t3.small platform/control plane, metrics-server usage, one pod per VPS, HPAs max 2 at 60%, NGF ingress on platform | `aws-smoke.mjs` overview assertions |
+| 4 | `/api/ops/overview` matches the real cluster: pools, t3.micro service VPS, t3.small platform/control plane, metrics-server usage, up to 2 app pods per VPS (each in its service pool, never more than 2 app pods on a node), HPAs max 4 at 60%, NGF ingress on platform | `aws-smoke.mjs` overview assertions |
 | 5 | Prometheus scrapes app `/metrics`; `/api/ops/metrics` returns the seven fixed series with real samples | `aws-smoke.mjs` metrics checks (waits for first sample) |
 | 6 | Pod logs stream from the Kubernetes API for gateway, inventory and payments | `aws-smoke.mjs` logs checks |
-| 7 | HPA and Cluster Autoscaler scale out a service VPS, the new node joins, the second pod runs on a separate VPS, then scale-in returns to baseline | `aws-watch.mjs` timeline + JSON evidence, k6 summary, optional kubectl watch |
+| 7 | HPA 1->2 packs two pods onto the first VPS with no new node; at a 3rd replica, Cluster Autoscaler adds a service VPS, the new node joins, the 3rd (and 4th) pod runs there, then scale-in returns to baseline | `aws-watch.mjs` timeline + JSON evidence, k6 summary, optional kubectl watch |
 | 8 | Cost stays bounded and teardown is clean | bounded test window, `aws-down.sh --yes`, clean-account check |
 
 ## Harness ready before the live run
@@ -39,7 +39,7 @@ All commands run from the repo root. Read `docs/aws-test-plan.md` and the script
 | Smoke gate | `node infra/qa/aws-smoke.mjs --wait 480` | Read-only acceptance gate. Reads `infra/aws/generated/aws-outputs.env` and `ops-basic-auth.txt`; waits for the backend, Prometheus and Pages config; exits 0 only if every hard check passes. Use `--skip-pages` for API-only reruns and `--wait 0` for an immediate pass. Never prints the password. |
 | Browser acceptance | `node infra/qa/aws-browser-check.mjs` | Playwright: live Pages storefront (catalog, cart, one real checkout, paid receipt, Ops link) and gateway `/ops/` behind Basic Auth (Live status, topology, VPS cards, HPAs, charts, logs, auth boundary). Uses the same generated outputs/credentials; `--skip-checkout`, `--skip-pages`, `--skip-ops` and `--wait` are available. |
 | Timeline watcher | `node infra/qa/aws-watch.mjs --duration 900 --stop-on-baseline` | Polls `/api/ops/overview` every 2s and prints only changes: VPS node added/removed, pod counts/placement, HPA replicas, Kubernetes scaling events. With `--stop-on-baseline` it stops early once a seen scale-out returns to baseline; otherwise it runs the full duration. Writes JSON evidence to `infra/aws/generated/qa-watch-<timestamp>.json` (or `--out`). Ctrl+C still writes evidence. The orchestrator passes `--stop-on-baseline --stop-file <runDir>/watch.stop` and stops the watcher promptly if no scale-out occurred. |
-| Load generator | `powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -BaseUrl $API -Mode products -PeakVus 160 -ThinkTimeMs 50 -HoldSeconds 360 -CheckoutRate 0` | k6 v2.4.0 from this laptop to the public HTTPS API. `-HoldSeconds 360` keeps peak load for 6 minutes so a new VPS has time to launch, join and run the second pod while load is still active. `-CheckoutRate 0` keeps the load read-only (no stock consumed). |
+| Load generator | `powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -BaseUrl $API -Mode products -PeakVus 160 -ThinkTimeMs 50 -HoldSeconds 360 -CheckoutRate 0` | k6 v2.4.0 from this laptop to the public HTTPS API. `-HoldSeconds 360` keeps peak load for 6 minutes so a new VPS has time to launch, join and run the third pod (the first node scale-out trigger) while load is still active. `-CheckoutRate 0` keeps the load read-only (no stock consumed). |
 | k6 smoke | `powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -BaseUrl $API -Mode smoke` | One VU: health, one product list, one real checkout. Use for a quick end-to-end transaction before load. |
 | Manager checks | `kubectl --kubeconfig <workload-kubeconfig> get hpa,pods -o wide -w`, `kubectl get machinedeployments -A`, `kubectl top nodes`, CAPI/autoscaler logs | Authoritative cluster view from the manager; use alongside the dashboard and watcher. Existing commands are in [aws-deployment.md](aws-deployment.md) section 8. |
 
@@ -104,18 +104,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -BaseUrl 
 
 Profile: 15s ramp to 24 VUs, 25s to 80 VUs, 20s to 160 VUs, **360s hold at 160 VUs**, 20s ramp down (`+ ~15s graceful ramp-down`). `-Mode products` hits `GET /api/products`, which exercises gateway and inventory (through gRPC), not payments.
 
-Expected sequence for each pool that crosses 60% CPU (gateway and/or inventory):
+Expected sequence for each pool that pushes past 60% CPU (450m per pod; gateway and/or inventory). Under high load the HPA can jump straight from 1 to 3 or 4 replicas, so read the sequence as possible steps rather than a fixed order:
 
-1. HPA asks for 2 replicas: watcher prints `HPA gateway replicas 1/1 -> 2/2` (or inventory; CPU and timing vary).
-2. The second pod cannot schedule on the first VPS because of required anti-affinity; it stays Pending until a new node exists.
+1. HPA asks for 2 replicas: watcher prints `HPA gateway replicas 1/1 -> 2/2` (or inventory; CPU and timing vary) and `PODS gateway 1 -> 2`; the 2nd pod packs onto the first VPS (2 x 750m = 1500m of 1750m usable). No `NODE +` is expected at this step; two pods on one node is the normal 2-replica state.
+2. If per-pod CPU stays above 450m, HPA asks for more than 2 replicas: watcher prints `HPA <service> replicas ... -> 3/3` or `... -> 4/4` (or a jump from 1 directly to 3/4). The 3rd pod stays Pending because the first VPS has no room for another 750m request (3 x 750m = 2250m > 1750m).
 3. Cluster Autoscaler raises that pool's MachineDeployment 1 -> 2 and CAPA launches a `t3.micro`.
-4. After boot and kubeadm join, the new node becomes Ready with `ecommerce.microservice=<pool>`; the second pod schedules on it. Watcher prints `NODE + <pool> ip-...`, `PODS <pool> 1 -> 2`, `POD + ... on <new-node>`, and the Kubernetes `ScalingReplicaSet`/`SuccessfulCreate` events.
-5. Because the hold lasts 6 minutes, you should see the new node and the Running second pod before load ends, not only after ramp-down.
+4. After boot and kubeadm join, the new node becomes Ready with `ecommerce.microservice=<pool>`; the Pending pod schedules on it. Watcher prints `NODE + <pool> ip-...`, `PODS <pool> 2 -> 3`, `POD + ... on <new-node>`, and workload-cluster Kubernetes events (for example `ScalingReplicaSet`). Cluster Autoscaler's `TriggeredScaleUp` event is emitted on the manager cluster, not in the workload event feed the watcher polls; confirm it with `kubectl -n cluster-autoscaler logs deploy/cluster-autoscaler` or manager events if needed.
+5. If load pushes the HPA to 4 replicas, the 4th pod also schedules on the new VPS (2 per VPS); each VPS never runs more than 2 app pods.
+6. Because the hold lasts 6 minutes, you should see the new node and the Running 3rd pod before load ends, not only after ramp-down.
 
 Stop conditions / tuning:
 
 - If no HPA change after roughly 2 minutes at peak, the laptop load did not push CPU past 60%. Let the run end, then retry with a higher `-PeakVus` (for example 220 to 260) or lower `-ThinkTimeMs` (for example 25 to 30). One run at a time.
-- If a second pod is Pending but no `NODE +` appears after about 2 to 3 minutes, check Cluster Autoscaler logs and MachineDeployment annotations on the manager (section 5 of the deployment guide); the watcher's `HPA` evidence still shows the pod demand.
+- If the HPA reaches only 2/2, the 2nd pod is packed on the first VPS; that is healthy and adds no node. To exercise Cluster Autoscaler, push a service to 3 replicas: raise `-PeakVus` (for example 220 to 300) or lower `-ThinkTimeMs` (for example 25 to 30) and rerun one run at a time.
+- If a 3rd pod is Pending but no `NODE +` appears after about 2 to 3 minutes, check Cluster Autoscaler logs and MachineDeployment annotations on the manager (section 5 of the deployment guide); the watcher's `HPA` evidence still shows the pod demand.
 - If k6 exits 99, thresholds were missed (`http_req_failed` < 10% and checks > 90% during scale-out). Read the k6 summary: some latency/error spikes are expected while a new VPS joins; sustained failures point to a real issue. Record the summary and watcher timeline together.
 - Laptop/ISP is the load source. If 260 VUs still does not move CPU, the bottleneck may be home upload/Wi-Fi rather than the cluster; stop and decide whether a temporary in-region load source is worth it. Do not add one without asking.
 
@@ -123,7 +125,7 @@ Stop conditions / tuning:
 
 Leave the watcher running (duration 900s from Step 3 covers it). After k6 ramps down:
 
-- HPA returns to 1 replica after the 45s scale-down window (`HPA <service> replicas 2/2 -> 1/1`).
+- HPA returns to 1 replica after the 45s scale-down window (`HPA <service> replicas 3/3 -> 2/2 -> 1/1`); the remaining pod packs onto the first VPS, so the extra node becomes empty.
 - Cluster Autoscaler marks the now-empty extra node unneeded after about 2 minutes, drains it, and CAPA terminates it (`NODE - <pool> ip-...`); service VPS counts return to 1 each.
 - Expected final baseline: `nodes=[control-plane=1, platform=1, gateway=1, inventory=1, payments=1]`, `appPods=[gateway 1/1 ready, inventory 1/1 ready, payments 1/1 ready]`; 4 workers total (3 service micro VPS + 1 platform), 6 EC2 instances including manager and control plane.
 - The watcher exits after its duration (or Ctrl+C), printing `[watch] evidence written: ...`. Keep that JSON with the k6 output and smoke/browser output for the final report.
@@ -153,6 +155,8 @@ This should show stronger evidence than the first pass: non-null samples for `ga
 When the evidence is collected, tear down with `bash infra/aws/scripts/aws-down.sh --yes` (from Git Bash with `AWS_PROFILE=ecommerce` and `AWS_REGION=ap-southeast-1`). Do not leave the stack running for later "maybe" tests; baseline is about USD 150-155/month on demand. Existing teardown and account-clean checks are in [aws-deployment.md](aws-deployment.md) sections 9 and 10. Keep `infra/aws/generated/qa-watch-*.json` and other QA outputs if useful, but never commit credentials or `aws-outputs.env`.
 
 ## 2026-12-17 live run findings and follow-up fixes
+
+**Superseded sizing:** these runs used the earlier one-app-pod-per-VPS layout (required anti-affinity, 500m CPU requests, HPA max 2; a 2nd replica stayed Pending and Cluster Autoscaler added a VPS). That layout is superseded by the current two-pods-per-VPS layout (750m requests, HPA max 4; HPA 1->2 packs on the first VPS and a 3rd replica triggers Cluster Autoscaler). The findings below are kept as history.
 
 Two live runs happened on the Singapore stack (managed by the user; not rerun by the agent):
 
@@ -199,7 +203,7 @@ Before changing node infrastructure, each generic EC2 tuning suggestion was chec
 Next run measurements to capture before choosing any node-platform optimization:
 
 - Gateway p50/p95/p99 and inventory `GetStock` p95 while both replicas are Ready.
-- Inventory gRPC calls per pod (should split across both after round_robin; previously 100% on one).
+- Inventory gRPC calls per pod (should split across both after round_robin plus the new 10s server connection recycling that forces DNS re-resolution; previously 100% on one, then 75/25 without recycling).
 - Node CPU and memory on the gateway/inventory pools (higher CPU is expected with 1500m limits; watch for >85% CPU or memory pressure).
 - Node launch -> Ready time and pod pull -> Ready time from the watcher events.
 - Any OOM, eviction, `MemoryPressure`, `DiskPressure`, or image-pull errors in the next watcher evidence.
@@ -212,7 +216,7 @@ Decision rules after that run: app-level tail latency with nodes under ~60% CPU 
 |---|---|
 | Smoke gate | Exit 0, 0 failed. Warnings (for example HPA current CPU null, empty logs) are investigated but do not fail the gate. |
 | Browser acceptance | Exit 0: Pages storefront shows 10 products; one checkout produces a paid receipt with a `mock_` payment reference; `/ops/` loads live with credentials; unauthenticated ops API returns 401; no page errors. |
-| k6 node-scale | k6 exits 0 (thresholds: failed requests < 10%, checks > 90%). Watcher or kubectl shows at least one service pool HPA 1->2, at least one `NODE +` for that pool, a second Running pod on the new node, and an extra pod in that pool. |
+| k6 node-scale | k6 exits 0 (thresholds: failed requests < 10%, checks > 90%). Watcher or kubectl shows at least one service pool HPA above 2 replicas (it may scale 1->2->3/4 or jump directly to 3/4), the 3rd pod Pending because the first VPS is full, at least one `NODE +` for that pool, the Pending pod Running on the new node, and never more than 2 app pods on any node (the 4th replica, if reached, also lands on the new VPS). A run that only reaches HPA 2/2 has two pods packed on one VPS and has not exercised node scale-out; raise `-PeakVus` and rerun. |
 | Scale-in | Watcher shows HPA back to 1/1 and `NODE -` for every extra node; final nodes back to the 5-node baseline. |
 | Teardown | `aws-down.sh` complete, clean-account check passes, no lingering EC2/EBS/EIP/RDS/ELB/CloudFormation/budget. |
 
@@ -220,7 +224,7 @@ Decision rules after that run: app-level tail latency with nodes under ~60% CPU 
 
 - `aws-up.sh`: about 45 to 65 minutes (existing estimate).
 - Test window after backend is ready: smoke under 1 minute when ready (up to 8 minutes if Pages is still deploying), browser about 1 minute, k6 about 7.5 minutes, scale-in wait about 3 to 5 minutes; around 15 to 20 minutes total.
-- Extra nodes exist only during scale-out: up to three extra `t3.micro` VPS (one per service pool), each roughly USD 0.02/hour on demand plus a 20 GB EBS volume; minutes of runtime are negligible next to the baseline hourly cost. The main cost is the stack simply being up, so tear down right after the evidence is captured.
+- Extra nodes exist only during scale-out: up to three extra `t3.micro` VPS (one per service pool), each roughly USD 0.02/hour on demand plus a 20 GB EBS volume; minutes of runtime are negligible next to the baseline hourly cost. The main cost is the stack simply being up, so tear down right after the evidence is captured. The 2-replica state (two pods on the first VPS) adds no EC2 cost; a new node appears only at the 3rd replica.
 - No new EC2, no load generator EC2, no Loki/Grafana; k6 runs on this laptop.
 
 ## Open decisions before live
@@ -230,6 +234,8 @@ Decision rules after that run: app-level tail latency with nodes under ~60% CPU 
 3. **Timing:** the live run needs your explicit go-ahead and a window of roughly 1.5 hours (up run, tests, teardown). No AWS calls happen until then.
 
 ## What was validated offline
+
+**Note:** these offline runs predate the current two-pods-per-VPS expectations in `aws-smoke.mjs` (HPA max 4, at most 2 app pods per VPS); rerun the mock smoke check when validating this revision.
 
 - `aws-smoke.mjs` against a temporary local mock of the API (HAProxy-equivalent auth, ops endpoints, real built React assets) and Pages: 43 passed, 0 failed, exit 0; failure paths checked for wrong credentials (401 message, exit 1), missing credentials (exit 2), invalid flags (exit 2) and `--skip-pages --wait 0` (36 passed, exit 0).
 - `aws-watch.mjs` against the mock while toggling baseline -> payments scaled state -> baseline: recorded baseline, `NODE +`, `PODS payments 1 -> 2`, `POD +`, `HPA payments 1/1 -> 2/2`, Kubernetes events, `NODE -`, `HPA 2/2 -> 1/1`, `BASELINE RESTORED`, wrote valid JSON evidence, and auto-stopped with `--stop-on-baseline`. A separate stop-file test confirmed graceful stop with evidence.

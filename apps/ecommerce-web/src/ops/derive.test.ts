@@ -14,6 +14,7 @@ import {
   isAutoscalingNow,
   latestValue,
   mergeActivity,
+  podsOnNode,
   shortPodName,
   type ActivityDraft,
 } from './derive';
@@ -44,8 +45,10 @@ function pod(name: string, service: PodService, nodeName: string | null, overrid
     phase: 'Running',
     ready: true,
     restarts: 0,
-    cpuMilli: 30,
-    memoryMi: 80,
+    cpuMilli: 450,
+    memoryMi: 120,
+    requests: { cpuMilli: 750, memoryMi: 512 },
+    limits: { cpuMilli: 1500, memoryMi: 1024 },
     ...overrides,
   };
 }
@@ -57,7 +60,7 @@ function hpa(service: ServiceName, current: number, desired: number, overrides: 
     currentReplicas: current,
     desiredReplicas: desired,
     minReplicas: 1,
-    maxReplicas: service === 'inventory' ? 3 : 2,
+    maxReplicas: 4,
     targetCpuUtilization: 60,
     currentCpuUtilization: 24,
     ...overrides,
@@ -238,14 +241,14 @@ describe('Kubernetes event conversion', () => {
 describe('autoscaling state', () => {
   it('derives per-pool VPS, pod-per-VPS and scaling labels', () => {
     const basePools = buildPools(baseline());
-    expect(basePools.map((pool) => pool.perVpsLabel)).toEqual(['1 pod / VPS', '1 pod / VPS', '1 pod / VPS']);
+    expect(basePools.map((pool) => pool.perVpsLabel)).toEqual(['up to 2 pods / VPS', 'up to 2 pods / VPS', 'up to 2 pods / VPS']);
     expect(isAutoscalingNow(baseline())).toBe(false);
     expect(basePools.every((pool) => !pool.scaling)).toBe(true);
 
     const scaledPools = buildPools(scaled());
     const payments = scaledPools.find((pool) => pool.service === 'payments');
     expect(payments?.nodes).toHaveLength(2);
-    expect(payments?.perVpsLabel).toBe('1 pod / VPS');
+    expect(payments?.perVpsLabel).toBe('up to 2 pods / VPS');
     expect(payments?.scaling).toBe(true);
     expect(payments?.scalingLabel).toBe('Scaled out · 2 VPS');
     expect(isAutoscalingNow(scaled())).toBe(true);
@@ -259,10 +262,48 @@ describe('autoscaling state', () => {
     expect(isAutoscalingNow(overview)).toBe(true);
   });
 
+  it('keeps two pods on one VPS without scaling and counts both on the node', () => {
+    const overview = baseline();
+    overview.pods.push(pod('payments-6d9f-33333', 'payments', 'ip-10-30-1-13'));
+    overview.hpas = [hpa('gateway', 1, 1), hpa('inventory', 1, 1), hpa('payments', 2, 2)];
+    const payments = buildPools(overview).find((pool) => pool.service === 'payments');
+    expect(payments?.nodes).toHaveLength(1);
+    expect(payments?.pods).toHaveLength(2);
+    expect(podsOnNode(payments?.pods ?? [], 'ip-10-30-1-13')).toHaveLength(2);
+    expect(payments?.readyPods).toBe(2);
+    expect(payments?.runningPods).toBe(2);
+    expect(payments?.scaling).toBe(false);
+    expect(payments?.scalingLabel).toBeNull();
+    expect(isAutoscalingNow(overview)).toBe(false);
+  });
+
+  it('treats a 3rd Pending replica as scaling, then two VPS as scaled out', () => {
+    const pending = baseline();
+    pending.pods.push(pod('payments-6d9f-33333', 'payments', 'ip-10-30-1-13'));
+    pending.pods.push(pod('payments-6d9f-44444', 'payments', null, { phase: 'Pending', ready: false }));
+    pending.hpas = [hpa('gateway', 1, 1), hpa('inventory', 1, 1), hpa('payments', 3, 3)];
+    const scaling = buildPools(pending).find((pool) => pool.service === 'payments');
+    expect(scaling?.nodes).toHaveLength(1);
+    expect(scaling?.scalingLabel).toBe('Scaling to 3');
+    expect(isAutoscalingNow(pending)).toBe(true);
+
+    const spread = baseline();
+    spread.nodes.push(node('ip-10-30-2-88', 'payments'));
+    spread.pods.push(pod('payments-6d9f-33333', 'payments', 'ip-10-30-1-13'));
+    spread.pods.push(pod('payments-6d9f-44444', 'payments', 'ip-10-30-2-88'));
+    spread.hpas = [hpa('gateway', 1, 1), hpa('inventory', 1, 1), hpa('payments', 3, 3)];
+    const scaledOut = buildPools(spread).find((pool) => pool.service === 'payments');
+    expect(scaledOut?.nodes).toHaveLength(2);
+    expect(scaledOut?.runningPods).toBe(3);
+    expect(scaledOut?.scalingLabel).toBe('Scaled out · 2 VPS');
+    expect(isAutoscalingNow(spread)).toBe(true);
+  });
+
   it('sums KPIs, falls back to the documented 3/6 VPS envelope, and tolerates null metrics', () => {
     const kpis = buildKpis(scaled(), null);
     expect(kpis.serviceVps).toBe(4);
     expect(kpis.vpsBaseline).toBe(3);
+    expect(kpis.vpsMax).toBe(6);
     expect(kpis.runningPods).toBe(4);
     expect(kpis.readyPods).toBe(4);
     expect(kpis.totalAppPods).toBe(4);

@@ -31,7 +31,7 @@ The base manifests define Gateway `ecommerce-gateway` (GatewayClass `nginx`, HTT
   `ecommerce.microservice: platform`, so these shared add-on pods run on `platform-md`
   (`t3.small`, 2 vCPU / 2 GiB). `install-addons.sh` also pins CoreDNS there and applies
   the lightweight Prometheus (also pinned to `platform`). The three service micro VPS
-  pools stay dedicated to their single microservice app pod (gateway/inventory/payments).
+  pools stay dedicated to their microservice's app pods (gateway/inventory/payments, up to two per VPS).
   Calico and kube-proxy remain DaemonSets on every node; AWS CCM runs on the control
   plane. Platform is sized `t3.small` because NGF carries all inbound API traffic and
   shares the node with CoreDNS, metrics-server, Prometheus and the NGF controller; 1 GiB
@@ -124,32 +124,37 @@ The API is **self-hosted HTTPS directly on the manager** (no CDN):
   nodeSelector matching: standard node labels extracted by the provider do not include
   `ecommerce.microservice`, so without it a Pending gateway/inventory/payments pod would
   not select any pool to grow.
-* **One app pod per VPS:** the AWS overlay (`infra/k8s/overlays/aws/kustomization.yaml`)
-  adds a required `podAntiAffinity` on `kubernetes.io/hostname` for gateway, inventory
-  and payments. A second replica of the same service cannot share the first micro VPS,
-  even though that node still has spare CPU, so it stays Pending and CA must add a node.
-  Rolling updates use `maxSurge: 0, maxUnavailable: 1` there: with maxSurge 1, required
-  anti-affinity would leave the replacement pod Pending on a one-node pool until CA
-  added a node.
-* **HPAs:** the overlay raises gateway/inventory/payments CPU requests to `500m` and
-  limits to `1500m` (one app pod per 2 vCPU `t3.micro` VPS); gateway and inventory HPA `maxReplicas` become `2` at 60% CPU, and
-  `payments-hpa.yaml` adds the payments HPA (min 1, max 2, 60% CPU). Payments is no longer
-  fixed at 1 on AWS. At 60% of the 500m request (300m average CPU), HPA asks for a 2nd
-  replica of that service; anti-affinity keeps it Pending; CA matches its nodeSelector
-  to the right pool using the annotations above and raises gateway-md, inventory-md or
-  payments-md 1 -> 2; CAPA launches a second `t3.micro` for that service only. Baseline:
+* **Up to two app pods per VPS:** the AWS overlay
+  (`infra/k8s/overlays/aws/kustomization.yaml`) removes required anti-affinity and sets
+  each gateway/inventory/payments pod to request `750m` CPU (limit `1500m`). A 2 vCPU
+  `t3.micro` has 2000m allocatable; minus Calico's 250m DaemonSet request, 1750m remains
+  for app pods: 2 x 750m = 1500m fits, while a 3rd 750m pod does not (2250m + 250m >
+  2000m). CPU requests alone therefore cap each VPS at two app pods of its pool. Rolling
+  updates use `maxSurge: 0, maxUnavailable: 1`: with two pods on a single-node pool,
+  maxSurge 1 would create a 3rd Pending pod and trigger CA during a normal rollout.
+* **HPAs:** the overlay raises gateway/inventory/payments CPU requests to `750m` and
+  limits to `1500m` (up to two app pods per 2 vCPU `t3.micro` VPS); gateway and inventory
+  HPA `maxReplicas` become `4` at 60% CPU, and `payments-hpa.yaml` adds the payments HPA
+  (min 1, max 4, 60% CPU). Payments is no longer fixed at 1 on AWS. At 60% of the 750m
+  request (450m average CPU), HPA asks for a 2nd replica and it packs onto the first VPS
+  (2 x 750m = 1500m of 1750m usable), so no node is added. If per-pod CPU stays above
+  450m, HPA asks for a 3rd replica; it stays Pending on CPU requests (3 x 750m = 2250m >
+  1750m), CA matches its nodeSelector to the right pool using the annotations above and
+  raises gateway-md, inventory-md or payments-md 1 -> 2; CAPA launches a second `t3.micro`
+  for that service only, where the 3rd and 4th pods schedule (2 per VPS). Baseline:
   3 service micro VPS + 1 platform `t3.small`; max: 6 service micro VPS + platform
-  (4 -> 7 workers). Per-service max 2 is a cost ceiling: raise both the HPA maxReplicas
-  and the matching MachineDeployment max-size together. After load stops, HPAs return
-  to 1 and CA drains/removes the now-empty node after ~2 minutes. Locally the base
-  manifest stays at 100m requests, HPA max 2/3, payments fixed at 1, with no
-  nodeSelectors or anti-affinity.
+  (4 -> 7 workers). Per-service max 2 VPS (4 replicas, 2 per VPS) is a cost ceiling:
+  raise both the HPA maxReplicas and the matching MachineDeployment max-size together.
+  After load stops, HPAs return to 1 and CA drains/removes the now-empty node after
+  ~2 minutes. Locally the base manifest stays at 100m requests, HPA max 2/3, payments
+  fixed at 1, with no nodeSelectors or anti-affinity.
 * Opt out: re-run `install-addons.sh --without-cluster-autoscaler` (or omit/delete the
   Deployment); the MachineDeployment annotations are harmless without CA. Remove the
   Deployment manually if an older run installed it: `kubectl -n cluster-autoscaler delete deployment cluster-autoscaler`.
-* Not yet exercised live end to end (one-pod-per-VPS layout, CoreDNS pinning, payments HPA
-  and node scale-out are statically validated only); `install-addons.sh
-  --without-cluster-autoscaler` reverts to HPA-only pod scaling.
+* The earlier one-pod-per-VPS layout was exercised live on 2026-12-17; the current
+  two-pods-per-VPS layout, its 3rd-replica node scale-out, CoreDNS pinning and payments
+  HPA are statically validated only. `install-addons.sh --without-cluster-autoscaler`
+  reverts to HPA-only pod scaling.
 
 ## Version sources
 

@@ -40,13 +40,13 @@ Manager EC2 (K3s v1.36.8+k3s1, arm64, Elastic IP) ------------------------------
              v                                 |
 Workload cluster "ecommerce-workload" (K8s v1.35.7, kubeadm on CAPA Ubuntu 24.04 x86_64 AMIs)
   - 1 control plane  t3.small  ("ecommerce-workload-control-plane")
-  - Dedicated VPS pools, ONE APP POD PER VPS (required podAntiAffinity on hostname), min 1 at baseline:
+  - Dedicated VPS pools, UP TO TWO APP PODS PER VPS (750m CPU request each, no anti-affinity), min 1 at baseline:
       gateway-md    1-2  t3.micro (2 vCPU, 1 GiB)  label ecommerce.microservice=gateway    gateway pods + migrate-gateway
       inventory-md  1-2  t3.micro                  label ecommerce.microservice=inventory  inventory pods + migrate-inventory
       payments-md   1-2  t3.micro                  label ecommerce.microservice=payments   payments pods + migrate-payments
       platform-md   1-1  t3.small (2 vCPU, 2 GiB)  label ecommerce.microservice=platform   NGF controller/data plane, cert-generator, CoreDNS, metrics-server, Prometheus
     (t3.micro/t3.small are x86_64 and Free Tier eligible; CAPA publishes Ubuntu 24.04 AMIs for x86_64 only. No swap: kubelet uses failSwapOn=true.)
-    (App Deployments/Jobs use nodeSelector ecommerce.microservice=<pool>; a required podAntiAffinity per service keeps one app pod per VPS; platform add-ons are pinned in infra/aws/addons/*-values.yaml, CoreDNS is pinned by install-addons.sh, and lightweight Prometheus is applied there too.)
+    (App Deployments/Jobs use nodeSelector ecommerce.microservice=<pool>; a 2 vCPU t3.micro fits two 750m-request app pods, so HPA 1->2 packs on the first VPS and a 3rd replica triggers Cluster Autoscaler; platform add-ons are pinned in infra/aws/addons/*-values.yaml, CoreDNS is pinned by install-addons.sh, and lightweight Prometheus is applied there too.)
   - add-ons: Calico v3.33.1 CNI, AWS CCM v1.35.3 (CRS), Gateway API v1.7.0,
              NGF 2.9.2 (HTTP NodePort 30080, no TLS on the Gateway),
              metrics-server chart 3.14.0, lightweight Prometheus v3.17.0 (platform node),
@@ -91,7 +91,7 @@ Encrypt certificate; HAProxy proxies plain HTTP to NGF on the workload nodes.
 | API TLS / ACME | **certbot** (Ubuntu package) + Let's Encrypt | Manager bootstrap owns issuance/renewal; HAProxy :443 serves the LE certificate for `API_HOSTNAME`; :80 serves ACME HTTP-01 and redirects to HTTPS. Owned by Terraform/cloud-init, not by these scripts. |
 | metrics-server | chart **3.14.0** | Same version as local; `--kubelet-insecure-tls` because kubeadm kubelet serving certs are self-signed (HPA needs metrics). |
 | Prometheus | **v3.17.0** | Lightweight single pod from `infra/aws/addons/prometheus.yaml`, pinned to `platform-md` in namespace `observability`; scrapes only app pods (`metrics=enabled`, port `http`, `/metrics`, 15s), 6 h / 350 MB retention. Used by the gateway `/api/ops/metrics` endpoint. No Loki or Grafana on AWS. |
-| Cluster Autoscaler | **v1.35.3** | Open-source `kubernetes/autoscaler` (Apache-2.0, not an AWS-managed service), run on the manager; scales the dedicated CAPI MachineDeployment pools (gateway-md 1-2, inventory-md 1-2, payments-md 1-2, platform-md 1-1): 3 -> 6 service `t3.micro` workers plus one `t3.small` platform node. One app pod per VPS is enforced by required podAntiAffinity, so a 2nd replica is Pending until CA adds a node. MachineDeployments carry `capacity.cluster-autoscaler.kubernetes.io/{cpu,memory,labels}` annotations so the CAPI provider's template nodes match each pod's nodeSelector. Installed by default via `install-addons.sh`; opt out with `--without-cluster-autoscaler`. |
+| Cluster Autoscaler | **v1.35.3** | Open-source `kubernetes/autoscaler` (Apache-2.0, not an AWS-managed service), run on the manager; scales the dedicated CAPI MachineDeployment pools (gateway-md 1-2, inventory-md 1-2, payments-md 1-2, platform-md 1-1): 3 -> 6 service `t3.micro` workers plus one `t3.small` platform node. Up to two app pods run per 2 vCPU VPS (2 x 750m = 1500m of 1750m usable after Calico's 250m request), so HPA 1->2 adds no node; a 3rd replica stays Pending on CPU requests (2250m > 1750m) until CA adds a node. MachineDeployments carry `capacity.cluster-autoscaler.kubernetes.io/{cpu,memory,labels}` annotations (cpu 1750m fits two 750m pods, not a third) so the CAPI provider's template nodes match each pod's nodeSelector. Installed by default via `install-addons.sh`; opt out with `--without-cluster-autoscaler`. |
 
 ## Why AWS CCM / providerID is required
 
@@ -527,30 +527,36 @@ run.
    objects because CAPA v2.13.1 implements the v1beta1 contract. Before upgrading CAPI
    to v1.16, move to a CAPA release implementing the v1beta2 contract and switch the
    Cluster/KCP/MachineDeployment/KubeadmConfigTemplate manifests to v1beta2.
-7. **Cluster Autoscaler + one-app-pod-per-VPS** is installed by default (open-source,
-   on the manager) but has not yet been exercised live end to end. It scales
-   MachineDeployments only after HPA-scaled pods stay Pending. The AWS overlay uses 500m
-   CPU requests / 1500m limits and HPA max 2 for each of gateway, inventory and payments
-   (`payments-hpa.yaml` is AWS-only; base local keeps payments at 1). It pins each app
-   Deployment/Job to its pool with `nodeSelector: ecommerce.microservice=<pool>` and adds
-   a required `podAntiAffinity` on `kubernetes.io/hostname` per service, so a 2nd replica
-   cannot share the first VPS and stays Pending. MachineDeployment bounds are
-   gateway-md 1-2, inventory-md 1-2, payments-md 1-2, platform-md 1-1: baseline 3 service
-   `t3.micro` + 1 `t3.small` platform, max 6 service `t3.micro` + platform. Rolling
-   updates use maxSurge 0 / maxUnavailable 1 so the old pod frees the node before the new
-   one schedules (maxSurge 1 with required anti-affinity would deadlock a single-node
-   pool until CA added a node). Each MachineDeployment has
-   `capacity.cluster-autoscaler.kubernetes.io/` annotations: `cpu: 1750m`, `memory: 768Mi`
-   (1600Mi and t3.small for platform), `labels: ecommerce.microservice=<pool>`. The CAPI
-   provider's scale-up template node needs capacity to be eligible and the labels
-   annotation to match nodeSelector-pinned Pending pods; without the labels annotation it
-   would only see standard arch/os/zone labels and never pick the pool.
+7. **Cluster Autoscaler + two-pods-per-VPS** is installed by default (open-source,
+   on the manager). The earlier one-pod-per-VPS layout was exercised live on 2026-12-17;
+   the current two-pods-per-VPS revision has not yet been exercised live end to end. It
+   scales MachineDeployments only after HPA-scaled pods stay Pending. The AWS overlay
+   uses 750m CPU requests / 1500m limits and HPA max 4 for each of gateway, inventory and
+   payments (`payments-hpa.yaml` is AWS-only; base local keeps payments at 1). It pins
+   each app Deployment/Job to its pool with `nodeSelector: ecommerce.microservice=<pool>`
+   and removes required anti-affinity. A 2 vCPU `t3.micro` (2000m allocatable) minus
+   Calico's 250m DaemonSet request leaves 1750m for app pods: 2 x 750m = 1500m fits, a
+   3rd 750m pod does not (2250m > 1750m). HPA 1->2 therefore packs the 2nd replica onto
+   the first VPS with no new node; when HPA asks for a 3rd replica, it stays Pending and
+   Cluster Autoscaler raises that service's MachineDeployment 1 -> 2, CAPA launches a new
+   `t3.micro`, and the 3rd and 4th replicas schedule there (2 per VPS). MachineDeployment
+   bounds are gateway-md 1-2, inventory-md 1-2, payments-md 1-2, platform-md 1-1:
+   baseline 3 service `t3.micro` + 1 `t3.small` platform, max 6 service `t3.micro` +
+   platform. Rolling updates use maxSurge 0 / maxUnavailable 1 so a single-node pool
+   never creates a 3rd Pending pod (maxSurge 1 would trigger CA during a normal rollout).
+   Each MachineDeployment has `capacity.cluster-autoscaler.kubernetes.io/` annotations:
+   `cpu: 1750m` (fits two 750m pods, not a third), `memory: 768Mi` (1600Mi and t3.small
+   for platform), `labels: ecommerce.microservice=<pool>`. The CAPI provider's scale-up
+   template node needs capacity to be eligible and the labels annotation to match
+   nodeSelector-pinned Pending pods; without the labels annotation it would only see
+   standard arch/os/zone labels and never pick the pool.
    `--node-group-auto-discovery=clusterapi:namespace=capi,clusterName=ecommerce-workload`
    and the MD min/max annotations are already in the manifests. Opt out with
-   `--without-cluster-autoscaler` (HPA-only pod scaling). The per-service max 2 is a cost
-   ceiling: raise both the HPA maxReplicas and the matching MD max-size together. HPA
-   target is 60% of CPU request (300m per pod); adjust in hpa.yaml / payments-hpa.yaml
-   and the overlay if live load shows scaling too early or too late.
+   `--without-cluster-autoscaler` (HPA-only pod scaling). The per-service max 2 VPS
+   (4 replicas, 2 per VPS) is a cost ceiling: raise both the HPA maxReplicas and the
+   matching MD max-size together. HPA target is 60% of CPU request (450m per pod);
+   adjust in hpa.yaml / payments-hpa.yaml and the overlay if live load shows scaling too
+   early or too late.
 8. **HAProxy sync timing**: backends update every 10s from CAPI Machines' InternalIPs.
    Right after machines appear, `:6443` and `:443` may briefly return 503 until the sync
    tick runs (`sudo systemctl start haproxy-sync.service` forces a refresh).
@@ -563,8 +569,8 @@ run.
     places all workers in the first public subnet (10.30.0.0/24); control-plane failure
     domains may spread across both public subnets. Each pool (gateway/inventory/payments/
     platform) is identified by the node label `ecommerce.microservice=<pool>`, not by AZ;
-    app pods only run in their own pool, one app pod per service VPS thanks to required
-    anti-affinity. CoreDNS is pinned to `platform-md` by `install-addons.sh`; Calico and
+    app pods only run in their own pool; CPU requests fit two app pods per service VPS
+    (no anti-affinity), and a 3rd replica triggers a second VPS. CoreDNS is pinned to `platform-md` by `install-addons.sh`; Calico and
     kube-proxy remain DaemonSets on every node. This is fine for the demo; add
     `failureDomain: ap-southeast-1a/1b` per MD to spread workers.
 

@@ -748,6 +748,72 @@ async function runOps(browser) {
       if (readyNodes.length === 0) throw new Error('no VPS node card shows VPS, Ready and CPU (inspected ' + nodeCount + ' node cards)');
       return 'HPA target 60% on ' + targetPools.join(', ') + '; ' + readyNodes.length + ' Ready VPS node card(s) with CPU (' + readyNodes.slice(0, 4).join(', ') + ')';
     });
+    await check('Topology states the 2-pods-per-VPS model and HPA averaging rule', async () => {
+      const hint = oneLine(await page.locator('.ops-cluster-hint').innerText().catch(() => ''));
+      if (!/up to 2 app pods per VPS/i.test(hint)) {
+        throw new Error('cluster hint does not state "up to 2 app pods per VPS" (got: ' + JSON.stringify(hint) + ')');
+      }
+      const pools = page.locator('.ops-pool');
+      const poolCount = await pools.count();
+      if (poolCount === 0) throw new Error('no service pools found');
+      let notes = 0;
+      let nodesChecked = 0;
+      let podsChecked = 0;
+      for (let i = 0; i < poolCount; i += 1) {
+        const pool = pools.nth(i);
+        const service = oneLine(await pool.locator('h4').innerText().catch(() => 'pool ' + i));
+        const sub = oneLine(await pool.locator('.ops-pool-sub').innerText().catch(() => ''));
+        if (!/up to 2 app pods per VPS/i.test(sub)) {
+          throw new Error(service + ' pool header does not state "up to 2 app pods per VPS" (got: ' + JSON.stringify(sub) + ')');
+        }
+        const policy = oneLine(await pool.locator('.ops-pool-policy').innerText().catch(() => ''));
+        if (policy !== 'up to 2 pods / VPS') {
+          throw new Error(service + ' pool footer policy is ' + JSON.stringify(policy) + ', expected "up to 2 pods / VPS"');
+        }
+        if ((await pool.locator('.ops-hpa:not(.ops-hpa--empty)').count()) > 0) {
+          notes += 1;
+          const note = oneLine(await pool.locator('.ops-hpa-note').first().innerText().catch(() => ''));
+          if (!/mean of each pod.s CPU usage divided by its CPU request/i.test(note)) {
+            throw new Error(service + ' HPA note does not explain the averaging formula: ' + JSON.stringify(note.slice(0, 240)));
+          }
+          if (!/750m per pod/i.test(note)) {
+            throw new Error(service + ' HPA note does not state the 750m pod CPU request: ' + JSON.stringify(note.slice(0, 240)));
+          }
+          if (!/3rd replica \(Pending\) triggers a new VPS/i.test(note)) {
+            throw new Error(service + ' HPA note does not describe the 3rd replica Pending -> new VPS behavior: ' + JSON.stringify(note.slice(0, 240)));
+          }
+          if (!/max 4 replicas = 2 VPS/i.test(note)) {
+            throw new Error(service + ' HPA note does not state "max 4 replicas = 2 VPS": ' + JSON.stringify(note.slice(0, 240)));
+          }
+          const rows = pool.locator('.ops-pod-usage-row');
+          const rowCount = await rows.count();
+          for (let r = 0; r < rowCount; r += 1) {
+            const row = oneLine(await rows.nth(r).innerText());
+            if (row.includes('CPU') && !row.includes('/ 750m')) {
+              throw new Error(service + ' pod usage row does not show a 750m CPU request: ' + JSON.stringify(row.slice(0, 180)));
+            }
+          }
+        }
+        const cards = pool.locator('.ops-node');
+        const cardCount = await cards.count();
+        for (let j = 0; j < cardCount; j += 1) {
+          const card = cards.nth(j);
+          nodesChecked += 1;
+          const nodeName = oneLine(await card.locator('.ops-node-name').first().innerText().catch(() => 'node ' + j));
+          const chips = await card.locator('.ops-pod').count();
+          podsChecked += chips;
+          if (chips > 2) throw new Error(nodeName + ' shows ' + chips + ' app pods, expected at most 2 per VPS');
+          if (chips > 0) {
+            const label = oneLine(await card.locator('.ops-node-pods > .ops-node-pods-label').first().innerText().catch(() => ''));
+            const shown = /^App pods\s+(\d+)$/.exec(label);
+            if (!shown) throw new Error(nodeName + ' app pod label is ' + JSON.stringify(label));
+            if (Number(shown[1]) !== chips) throw new Error(nodeName + ' label says ' + shown[1] + ' app pods but renders ' + chips);
+          }
+        }
+      }
+      if (notes === 0) throw new Error('no service pool shows the HPA averaging note');
+      return 'Up to 2 app pods per VPS on ' + poolCount + ' pool headers; ' + notes + ' HPA averaging note(s) with 750m requests; ' + nodesChecked + ' VPS node card(s), ' + podsChecked + ' app pod chip(s), none above 2 per VPS';
+    });
     await check('Service metrics shows 7 chart panels with Prometheus live', async () => {
       const section = page.locator('.ops-metrics');
       await section.scrollIntoViewIfNeeded().catch(() => undefined);

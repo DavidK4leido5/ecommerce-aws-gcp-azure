@@ -18,16 +18,20 @@
 #     (kubernetes/autoscaler, Apache-2.0). No AWS-managed autoscaling service is used.
 #   - Single replica, leader election disabled: no Lease RBAC needed.
 #   - HPA (infra/k8s/overlays/aws) scales pods; CA scales MachineDeployments when pods
-#     stay Pending because their dedicated micro VPS pool has no room. Required pod
-#     anti-affinity (one app pod per VPS) means the 2nd replica of a service is Pending
-#     even though the first node still has free CPU; the pool's max-size lets CA add one
-#     more t3.micro for that service. Bounds: gateway-md 1-2, inventory-md 1-2,
+#     stay Pending because their dedicated micro VPS pool has no room. Each app pod
+#     requests 750m CPU (limit 1500m), so a 2 vCPU t3.micro (1750m usable after Calico's
+#     250m request) fits 2 app pods (1500m) but not a 3rd (2250m): HPA 1 -> 2 packs onto
+#     the first VPS with no node added, while more than 2 replicas (3rd/4th; HPA may jump
+#     directly there) stay Pending on CPU requests and trigger CA to add one more t3.micro
+#     for that service; the 3rd and 4th replicas then schedule on the new VPS (2 per VPS).
+#     Bounds: gateway-md 1-2, inventory-md 1-2,
 #     payments-md 1-2, platform-md 1-1 (3 service t3.micro + 1 platform t3.small at
 #     baseline, up to 6 service t3.micro + 1 platform t3.small).
 #   - Each MachineDeployment carries capacity annotations (cpu 1750m, memory 768Mi,
 #     labels ecommerce.microservice=<pool>) because the CAPI provider builds its
-#     scale-up template node from those annotations plus existing node labels; the
-#     labels are what let it match a Pending pod's nodeSelector to the right pool.
+#     scale-up template node from those annotations plus existing node labels; the labels
+#     are what let it match a Pending pod's nodeSelector to the right pool. The 1750m CPU
+#     capacity fits two 750m app pods (1500m) but not a third (2250m).
 #   - Scale-down timers are shortened to 2m for the demo so an extra EC2 micro VPS
 #     returns after load stops; production clusters usually keep the 10m defaults.
 apiVersion: v1
