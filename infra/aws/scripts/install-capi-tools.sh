@@ -114,11 +114,12 @@ else
   else
     cfn_rc=$?
     printf '%s\n' "${cfn_out}"
-    if printf '%s' "${cfn_out}" | grep -q 'No updates are to be performed'; then
-      log "CloudFormation stack already up to date (No updates are to be performed)"
-    else
-      die "clusterawsadm bootstrap iam create-cloudformation-stack failed (exit ${cfn_rc})"
-    fi
+    case "${cfn_out}" in
+      *'No updates are to be performed'*)
+        log "CloudFormation stack already up to date (No updates are to be performed)" ;;
+      *)
+        die "clusterawsadm bootstrap iam create-cloudformation-stack failed (exit ${cfn_rc})" ;;
+    esac
   fi
 fi
 
