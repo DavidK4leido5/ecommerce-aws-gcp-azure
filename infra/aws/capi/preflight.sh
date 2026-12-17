@@ -95,7 +95,8 @@ API_BASE_URL="${API_BASE_URL%/}"
 EXPECTED_API_BASE="https://${API_HOSTNAME}"
 BOOTSTRAP_LOG="${BOOTSTRAP_LOG:-/var/log/ecommerce-bootstrap.log}"
 BOOTSTRAP_PENDING=0
-if command -v pgrep >/dev/null 2>&1 && pgrep -f 'cloud-init|ecommerce-manager-bootstrap|certbot' >/dev/null 2>&1; then
+# Exclude the acme-webroot helper (/var/www/certbot) from the certbot match; see aws-up.sh.
+if command -v pgrep >/dev/null 2>&1 && pgrep -f 'cloud-init|ecommerce-manager-bootstrap|bin/certbot( |$)' >/dev/null 2>&1; then
   BOOTSTRAP_PENDING=1
 fi
 api_bootstrap_hint() {

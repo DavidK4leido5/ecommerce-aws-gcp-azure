@@ -438,7 +438,10 @@ set -u
 API_HOSTNAME="$1"
 EIP="$2"
 export KUBECONFIG="$HOME/.kube/config"
-if pgrep -f 'ecommerce-manager-bootstrap|certbot' >/dev/null 2>&1; then echo "bootstrap/certbot still running"; exit 1; fi
+# Match the bootstrap script and the certbot binary itself. Do not use a bare 'certbot' pattern:
+# acme-webroot runs "python3 -m http.server ... --directory /var/www/certbot", so a bare
+# certbot substring matches that helper forever and wait-manager never becomes ready.
+if pgrep -f 'ecommerce-manager-bootstrap|bin/certbot( |$)' >/dev/null 2>&1; then echo "bootstrap/certbot still running"; exit 1; fi
 ci="$(cloud-init status 2>/dev/null || true)"
 case "$ci" in
   *"status: error"*|*"status: degraded"*) echo "cloud-init reported an error: $(printf '%s' "$ci" | tr '\n' ' ')"; exit 2 ;;

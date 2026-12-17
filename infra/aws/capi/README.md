@@ -268,7 +268,7 @@ Cluster Autoscaler is installed by default in step 3 (open-source `kubernetes/au
    does **not** fail); `http://127.0.0.1/` with `Host: API_HOSTNAME` must return `301` to
    `https://API_HOSTNAME/`; a probe under `/.well-known/acme-challenge/` must return `404`
    from the webroot helper (not a redirect or 5xx). If manager bootstrap/certbot is still running
-   (`pgrep -f 'cloud-init|ecommerce-manager-bootstrap|certbot'`), TLS/:443/:80 findings are INFO
+   (`pgrep -f 'cloud-init|ecommerce-manager-bootstrap|bin/certbot( |$)'`; the pattern intentionally avoids the acme-webroot helper whose path is `/var/www/certbot`), TLS/:443/:80 findings are INFO
    with the next step; otherwise they are FAIL with ACME troubleshooting commands.
    CAPI/CAPA controllers, instance profiles and tools that only exist after step 1 are
    reported as INFO, not failures. If the AMI check fails it prints recent available
