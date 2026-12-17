@@ -22,7 +22,10 @@ Checkout requests per second. Omit for the script default (0.1/s in load mode, 0
 Peak virtual users for the products scenario. Default: 80.
 
 .PARAMETER ThinkTimeMs
-Pause between products requests per VU, in milliseconds. Default: 100.
+    Pause between products requests per VU, in milliseconds. Default: 100.
+
+.PARAMETER HoldSeconds
+Seconds to hold peak VUs in the products scenario. Default: 75. For the AWS node-scale run use 360 so the new VPS can launch and join while load is still at peak.
 
 .PARAMETER CheckoutProductId
 Product id bought by the checkout scenario. Default: Braided USB-C Cable (11111111-1111-4111-8111-111111111110, initial stock 60).
@@ -36,6 +39,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -PeakVus 100 -CheckoutRate 0
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -Mode smoke -BaseUrl http://localhost:8080
+.EXAMPLE
+powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -BaseUrl https://api.example.sslip.io -Mode products -PeakVus 160 -ThinkTimeMs 50 -HoldSeconds 360 -CheckoutRate 0
 #>[CmdletBinding()]
 param(
     [string]$BaseUrl = 'http://localhost:8080',
@@ -46,6 +51,8 @@ param(
     [int]$PeakVus = 0,
     [ValidateRange(-1, 60000)]
     [int]$ThinkTimeMs = -1,
+    [ValidateRange(-1, 1800)]
+    [int]$HoldSeconds = -1,
     [string]$CheckoutProductId = '',
     [string[]]$K6Args = @()
 )
@@ -77,16 +84,21 @@ try {
     if ($CheckoutRate -ge 0) { $env:CHECKOUT_RATE = [string]$CheckoutRate }
     if ($PeakVus -gt 0) { $env:PEAK_VUS = [string]$PeakVus }
     if ($ThinkTimeMs -ge 0) { $env:THINK_TIME_MS = [string]$ThinkTimeMs }
+    if ($HoldSeconds -ge 0) { $env:HOLD_SECONDS = [string]$HoldSeconds }
     if ($CheckoutProductId) { $env:CHECKOUT_PRODUCT_ID = $CheckoutProductId }
 
     Write-Host '=== Ecommerce k6 load test ==='
     Write-Host "  Base URL : $BaseUrl"
     Write-Host "  Mode     : $Mode"
+    $effectiveHold = if ($HoldSeconds -ge 0) { $HoldSeconds } else { 75 }
+    Write-Host "  Hold     : $effectiveHold s (products peak hold)"
     Write-Host "  Script   : $ScriptPath"
     Write-Host "  k6       : $k6Path"
     if ($K6Args.Count -gt 0) { Write-Host "  k6 args  : $($K6Args -join ' ')" }
-    Write-Host '  Gateway port-forward (if not already running):'
-    Write-Host '    kubectl -n ecommerce port-forward svc/ecommerce-gateway-nginx 8080:80'
+    if ($BaseUrl -match '^https?://(localhost|127\.0\.0\.1)(:|/|$)') {
+        Write-Host '  Gateway port-forward (if not already running):'
+        Write-Host '    kubectl -n ecommerce port-forward svc/ecommerce-gateway-nginx 8080:80'
+    }
     Write-Host ''
 
     $k6RunArgs = @('run') + $K6Args + @($ScriptPath)
@@ -98,7 +110,7 @@ try {
     } elseif ($exitCode -eq 99) {
         Write-Host 'k6 completed but one or more thresholds failed (exit 99). Check the summary above; the gateway may be overloaded or unhealthy.' -ForegroundColor Yellow
     } else {
-        Write-Host "k6 failed (exit $exitCode). Is the stack deployed and the port-forward to svc/ecommerce-gateway-nginx running on ${BaseUrl}?" -ForegroundColor Yellow
+        Write-Host "k6 failed (exit $exitCode). Is the stack deployed and ${BaseUrl}/healthz reachable? (Local runs need the NGF port-forward; AWS runs need the public HTTPS API.)" -ForegroundColor Yellow
     }
     exit $exitCode
 } catch {

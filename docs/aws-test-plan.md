@@ -1,0 +1,185 @@
+# AWS Live Test Plan
+
+Prepared on 2026-12-17 before the next live AWS run. The AWS stack is still torn down and **no live AWS calls were made while preparing these tests**. Everything here was validated offline against a local mock API and Pages server; the live run needs your explicit go-ahead first.
+
+The goal is to make the live window short and decisive: the moment `aws-up.sh` finishes, run one readiness gate, one browser acceptance pass, then one timed load run while a watcher records the autoscaling timeline, and tear down.
+
+## Fast path: one command
+
+After `aws-up.sh` completes and you have given the go-ahead, run this from the repo root in PowerShell:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File infra/qa/aws-live-run.ps1
+```
+
+It runs the smoke gate (up to 480s wait for backend/Prometheus/Pages readiness, aborting on failure), the Playwright browser acceptance pass (one real checkout plus `/ops/` behind Basic Auth, aborting on failure), starts the watcher and waits for its `BASELINE` line, runs the k6 node-scale profile (`-PeakVus 160 -ThinkTimeMs 50 -HoldSeconds 360 -CheckoutRate 0`), then waits for HPA/CA to return to baseline (watcher auto-stops on baseline; its timeline and logs are printed) and writes everything to `infra/aws/generated/live-test-<timestamp>/` (`smoke.log`, `browser.log`, `watch.log`, `watch.json`, `k6.log`). Exit code is 0 only when smoke, browser, k6 and watcher evidence all succeed. It does **not** tear AWS down; run `aws-down.sh --yes` afterwards.
+
+Useful flags: `-SkipBrowser` (checks and load only), `-SkipLoad -SkipBrowser` (smoke gate only), `-SkipSmoke` (if you just ran it), `-PeakVus 220 -ThinkTimeMs 30` to push harder, `-HoldSeconds 360`, `-PagesWaitSeconds 480`, `-OutDir <path>`. The manual steps below explain each stage and are the fallback for debugging or when you want to run stages individually. The orchestrator was rehearsed end to end against a local mock (baseline no-scale-out path and scaled-out/back-to-baseline path); it has not touched AWS.
+
+## Test objectives
+
+| # | Objective | Evidence |
+|---|---|---|
+| 1 | HAProxy Basic Auth protects `/ops*` and `/api/ops*` only; public storefront and API routes stay open | `aws-smoke.mjs`: 401 without or with wrong credentials, 200 with credentials, public 200/404 checks |
+| 2 | React storefront works from GitHub Pages against the new API origin, including CORS and one paid checkout | `aws-browser-check.mjs` storefront flow + `aws-smoke.mjs` Pages/CORS checks |
+| 3 | React ops dashboard works live behind Basic Auth with real topology, metrics, logs and events | `aws-browser-check.mjs` ops flow; `aws-smoke.mjs` `/api/ops/*` checks |
+| 4 | `/api/ops/overview` matches the real cluster: pools, t3.micro service VPS, t3.small platform/control plane, metrics-server usage, one pod per VPS, HPAs max 2 at 60%, NGF ingress on platform | `aws-smoke.mjs` overview assertions |
+| 5 | Prometheus scrapes app `/metrics`; `/api/ops/metrics` returns the seven fixed series with real samples | `aws-smoke.mjs` metrics checks (waits for first sample) |
+| 6 | Pod logs stream from the Kubernetes API for gateway, inventory and payments | `aws-smoke.mjs` logs checks |
+| 7 | HPA and Cluster Autoscaler scale out a service VPS, the new node joins, the second pod runs on a separate VPS, then scale-in returns to baseline | `aws-watch.mjs` timeline + JSON evidence, k6 summary, optional kubectl watch |
+| 8 | Cost stays bounded and teardown is clean | bounded test window, `aws-down.sh --yes`, clean-account check |
+
+## Harness ready before the live run
+
+All commands run from the repo root. Read `docs/aws-test-plan.md` and the scripts' `--help` before starting.
+
+| Tool | Command | What it does |
+|---|---|---|
+| One-command sequence | `powershell -NoProfile -ExecutionPolicy Bypass -File infra/qa/aws-live-run.ps1` | Runs smoke gate -> browser acceptance -> watcher + k6 node-scale -> scale-in wait; aborts before load if a check fails; writes logs and watcher JSON under `infra/aws/generated/live-test-<timestamp>/`; leaves teardown to you. |
+| Smoke gate | `node infra/qa/aws-smoke.mjs --wait 480` | Read-only acceptance gate. Reads `infra/aws/generated/aws-outputs.env` and `ops-basic-auth.txt`; waits for the backend, Prometheus and Pages config; exits 0 only if every hard check passes. Use `--skip-pages` for API-only reruns and `--wait 0` for an immediate pass. Never prints the password. |
+| Browser acceptance | `node infra/qa/aws-browser-check.mjs` | Playwright: live Pages storefront (catalog, cart, one real checkout, paid receipt, Ops link) and gateway `/ops/` behind Basic Auth (Live status, topology, VPS cards, HPAs, charts, logs, auth boundary). Uses the same generated outputs/credentials; `--skip-checkout`, `--skip-pages`, `--skip-ops` and `--wait` are available. |
+| Timeline watcher | `node infra/qa/aws-watch.mjs --duration 900 --stop-on-baseline` | Polls `/api/ops/overview` every 2s and prints only changes: VPS node added/removed, pod counts/placement, HPA replicas, Kubernetes scaling events. With `--stop-on-baseline` it stops early once a seen scale-out returns to baseline; otherwise it runs the full duration. Writes JSON evidence to `infra/aws/generated/qa-watch-<timestamp>.json` (or `--out`). Ctrl+C still writes evidence. The orchestrator passes `--stop-on-baseline --stop-file <runDir>/watch.stop` and stops the watcher promptly if no scale-out occurred. |
+| Load generator | `powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -BaseUrl $API -Mode products -PeakVus 160 -ThinkTimeMs 50 -HoldSeconds 360 -CheckoutRate 0` | k6 v2.4.0 from this laptop to the public HTTPS API. `-HoldSeconds 360` keeps peak load for 6 minutes so a new VPS has time to launch, join and run the second pod while load is still active. `-CheckoutRate 0` keeps the load read-only (no stock consumed). |
+| k6 smoke | `powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -BaseUrl $API -Mode smoke` | One VU: health, one product list, one real checkout. Use for a quick end-to-end transaction before load. |
+| Manager checks | `kubectl --kubeconfig <workload-kubeconfig> get hpa,pods -o wide -w`, `kubectl get machinedeployments -A`, `kubectl top nodes`, CAPI/autoscaler logs | Authoritative cluster view from the manager; use alongside the dashboard and watcher. Existing commands are in [aws-deployment.md](aws-deployment.md) section 8. |
+
+Playwright resolution: `aws-browser-check.mjs` first tries `import('playwright')`, then the global npm Playwright installed on this device (Chromium already present); override with `PLAYWRIGHT_MODULE` if needed. No Playwright dependency was added to the repo.
+
+## Live sequence after `aws-up.sh` finishes
+
+Set the API URL once in PowerShell. `aws-up.sh` writes the generated outputs and credentials; smoke, browser check and watcher read them automatically. k6 needs the URL explicitly:
+
+```powershell
+Set-Location C:\Users\Dev\Desktop\Dev\ecommerce-aws-gcp-azure
+$API = ((Get-Content .\infra\aws\generated\aws-outputs.env | Select-String '^API_BASE_URL=').Line -split '=', 2)[1]
+```
+
+Run the steps in order. Total test window after the backend is up is roughly 15 to 20 minutes; the 6-minute load hold plus scale-in wait is most of it.
+
+### Step 1: Readiness gate (about 10 to 60 seconds; waits up to 8 minutes if Pages is still deploying)
+
+```powershell
+node infra/qa/aws-smoke.mjs --wait 480
+```
+
+Expected: `Summary: ... 0 failed` and exit code 0. Typical first-pass time is a few seconds; if the Pages workflow is still propagating the new `API_BASE_URL`, the script prints `[WAIT]` and polls until the Pages config matches. If it fails:
+
+- `Backend readiness ... timed out`: read the last `[WAIT]` reason; check `aws-up` logs, gateway pods and `ops-basic-auth.txt`.
+- `metrics ... available=false`: check Prometheus pods/logs and `PROMETHEUS_URL`; `kubectl --kubeconfig ... -n observability get pods,svc`.
+- `GitHub Pages runtime config ...`: check the `frontend-pages.yml` run and the `API_BASE_URL` repository variable; the live Pages config must equal `$API`.
+- `HAProxy ... 401`: credentials are stale or wrong; re-run `aws-up.sh --from wait-manager --yes` or copy `/etc/haproxy/ops-basic-auth.env` manually.
+- Any `overview:` failure: the message names the missing pool, pod, HPA or metric. Inspect with `kubectl --kubeconfig ... -n ecommerce get pods,hpa,deploy -o wide`.
+
+Do not start load until the smoke gate passes.
+
+### Step 2: Browser acceptance (about 30 to 60 seconds)
+
+```powershell
+node infra/qa/aws-browser-check.mjs
+```
+
+Expected: `[PASS]` lines and exit 0. This performs **one real checkout** on the Pages storefront (order created in RDS; stock decremented by one; payment is the mock provider), then loads the live `/ops/` dashboard with HTTP credentials and checks the auth boundary (401 without credentials, 200 with). Use `--skip-checkout` for a later rerun that should not place another order. If it fails, fix the issue before running k6; do not stack load tests on a broken UI.
+
+### Step 3: Start the watcher (one terminal, leave running)
+
+```powershell
+node infra/qa/aws-watch.mjs --duration 900 --stop-on-baseline
+```
+
+Wait for the `BASELINE` line. Expected baseline: `nodes=[control-plane=1, platform=1, gateway=1, inventory=1, payments=1]`, `appPods=[gateway 1/1 ready, inventory 1/1 ready, payments 1/1 ready]`, `hpas=[gateway 1/1, inventory 1/1, payments 1/1]`, `prometheus=reachable`. The watcher prints changes only (plus a 30s heartbeat) and records everything to `infra/aws/generated/qa-watch-*.json`.
+
+Optional second terminal: watch the workload cluster from the manager (see section 8 of the deployment guide for the kubeconfig paths):
+
+```bash
+kubectl --kubeconfig ~/ecommerce-aws-gcp-azure/infra/aws/generated/ecommerce-workload.kubeconfig -n ecommerce get hpa,pods -o wide -w
+# On the manager, default kubeconfig:
+kubectl get machinedeployments.cluster.x-k8s.io -A
+```
+
+### Step 4: Node-scale k6 run (about 7 minutes 20 seconds)
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -BaseUrl $API -Mode products -PeakVus 160 -ThinkTimeMs 50 -HoldSeconds 360 -CheckoutRate 0
+```
+
+Profile: 15s ramp to 24 VUs, 25s to 80 VUs, 20s to 160 VUs, **360s hold at 160 VUs**, 20s ramp down (`+ ~15s graceful ramp-down`). `-Mode products` hits `GET /api/products`, which exercises gateway and inventory (through gRPC), not payments.
+
+Expected sequence for each pool that crosses 60% CPU (gateway and/or inventory):
+
+1. HPA asks for 2 replicas: watcher prints `HPA gateway replicas 1/1 -> 2/2` (or inventory; CPU and timing vary).
+2. The second pod cannot schedule on the first VPS because of required anti-affinity; it stays Pending until a new node exists.
+3. Cluster Autoscaler raises that pool's MachineDeployment 1 -> 2 and CAPA launches a `t3.micro`.
+4. After boot and kubeadm join, the new node becomes Ready with `ecommerce.microservice=<pool>`; the second pod schedules on it. Watcher prints `NODE + <pool> ip-...`, `PODS <pool> 1 -> 2`, `POD + ... on <new-node>`, and the Kubernetes `ScalingReplicaSet`/`SuccessfulCreate` events.
+5. Because the hold lasts 6 minutes, you should see the new node and the Running second pod before load ends, not only after ramp-down.
+
+Stop conditions / tuning:
+
+- If no HPA change after roughly 2 minutes at peak, the laptop load did not push CPU past 60%. Let the run end, then retry with a higher `-PeakVus` (for example 220 to 260) or lower `-ThinkTimeMs` (for example 25 to 30). One run at a time.
+- If a second pod is Pending but no `NODE +` appears after about 2 to 3 minutes, check Cluster Autoscaler logs and MachineDeployment annotations on the manager (section 5 of the deployment guide); the watcher's `HPA` evidence still shows the pod demand.
+- If k6 exits 99, thresholds were missed (`http_req_failed` < 10% and checks > 90% during scale-out). Read the k6 summary: some latency/error spikes are expected while a new VPS joins; sustained failures point to a real issue. Record the summary and watcher timeline together.
+- Laptop/ISP is the load source. If 260 VUs still does not move CPU, the bottleneck may be home upload/Wi-Fi rather than the cluster; stop and decide whether a temporary in-region load source is worth it. Do not add one without asking.
+
+### Step 5: Scale-in observation (about 3 to 5 minutes after k6 ends)
+
+Leave the watcher running (duration 900s from Step 3 covers it). After k6 ramps down:
+
+- HPA returns to 1 replica after the 45s scale-down window (`HPA <service> replicas 2/2 -> 1/1`).
+- Cluster Autoscaler marks the now-empty extra node unneeded after about 2 minutes, drains it, and CAPA terminates it (`NODE - <pool> ip-...`); service VPS counts return to 1 each.
+- Expected final baseline: `nodes=[control-plane=1, platform=1, gateway=1, inventory=1, payments=1]`, `appPods=[gateway 1/1 ready, inventory 1/1 ready, payments 1/1 ready]`; 4 workers total (3 service micro VPS + 1 platform), 6 EC2 instances including manager and control plane.
+- The watcher exits after its duration (or Ctrl+C), printing `[watch] evidence written: ...`. Keep that JSON with the k6 output and smoke/browser output for the final report.
+
+### Step 6: Optional payments-focused run (decide before live)
+
+`-Mode products` does not call payments, so the payments HPA and `payments-md` pool are not exercised by Steps 4 and 5. If you want to test payments scaling live, the only current path is real checkout traffic, for example:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -BaseUrl $API -Mode checkout -CheckoutRate 0.5 -CheckoutDuration 60s
+```
+
+Caveats: this creates up to about 30 real orders and consumes up to 30 units of the default product (initial stock 60). Payments may or may not cross the 60% CPU target at that rate, and stock caps how long the run can continue. Recommended: skip this in the first live session, validate gateway and inventory scale-out first, then decide with real CPU data. Do not raise the checkout rate blindly; stock depletion turns later requests into 409s and distorts the picture.
+
+### Step 7: Rerun read-only telemetry checks after traffic (optional, about 15 seconds)
+
+With real traffic having flowed, rerun the smoke gate without waiting for Pages:
+
+```powershell
+node infra/qa/aws-smoke.mjs --skip-pages --wait 0
+```
+
+This should show stronger evidence than the first pass: non-null samples for `gatewayRps`, `gatewayP95Ms`, `inventoryRps`, etc. in `/api/ops/metrics`, and gateway/inventory logs populated. The browser script can also be rerun with `--skip-checkout --skip-pages` if you want a live screenshot of the scaled-out state, though the watcher JSON is the primary scale-out evidence.
+
+### Step 8: Teardown and account check
+
+When the evidence is collected, tear down with `bash infra/aws/scripts/aws-down.sh --yes` (from Git Bash with `AWS_PROFILE=ecommerce` and `AWS_REGION=ap-southeast-1`). Do not leave the stack running for later "maybe" tests; baseline is about USD 150-155/month on demand. Existing teardown and account-clean checks are in [aws-deployment.md](aws-deployment.md) sections 9 and 10. Keep `infra/aws/generated/qa-watch-*.json` and other QA outputs if useful, but never commit credentials or `aws-outputs.env`.
+
+## Pass criteria
+
+| Gate | Pass |
+|---|---|
+| Smoke gate | Exit 0, 0 failed. Warnings (for example HPA current CPU null, empty logs) are investigated but do not fail the gate. |
+| Browser acceptance | Exit 0: Pages storefront shows 10 products; one checkout produces a paid receipt with a `mock_` payment reference; `/ops/` loads live with credentials; unauthenticated ops API returns 401; no page errors. |
+| k6 node-scale | k6 exits 0 (thresholds: failed requests < 10%, checks > 90%). Watcher or kubectl shows at least one service pool HPA 1->2, at least one `NODE +` for that pool, a second Running pod on the new node, and an extra pod in that pool. |
+| Scale-in | Watcher shows HPA back to 1/1 and `NODE -` for every extra node; final nodes back to the 5-node baseline. |
+| Teardown | `aws-down.sh` complete, clean-account check passes, no lingering EC2/EBS/EIP/RDS/ELB/CloudFormation/budget. |
+
+## Cost and time budget
+
+- `aws-up.sh`: about 45 to 65 minutes (existing estimate).
+- Test window after backend is ready: smoke under 1 minute when ready (up to 8 minutes if Pages is still deploying), browser about 1 minute, k6 about 7.5 minutes, scale-in wait about 3 to 5 minutes; around 15 to 20 minutes total.
+- Extra nodes exist only during scale-out: up to three extra `t3.micro` VPS (one per service pool), each roughly USD 0.02/hour on demand plus a 20 GB EBS volume; minutes of runtime are negligible next to the baseline hourly cost. The main cost is the stack simply being up, so tear down right after the evidence is captured.
+- No new EC2, no load generator EC2, no Loki/Grafana; k6 runs on this laptop.
+
+## Open decisions before live
+
+1. **Payments scaling scope:** default is gateway and inventory only via products load. Say if you want the optional checkout-focused payments run in the same live window or want to defer it.
+2. **Laptop as the only load source:** assumed yes. If 160 to 260 VUs on this laptop and home network cannot push CPU over 60%, we decide together whether to add a temporary in-region load source (extra cost) or accept HPA/CA evidence at the achieved load.
+3. **Timing:** the live run needs your explicit go-ahead and a window of roughly 1.5 hours (up run, tests, teardown). No AWS calls happen until then.
+
+## What was validated offline
+
+- `aws-smoke.mjs` against a temporary local mock of the API (HAProxy-equivalent auth, ops endpoints, real built React assets) and Pages: 43 passed, 0 failed, exit 0; failure paths checked for wrong credentials (401 message, exit 1), missing credentials (exit 2), invalid flags (exit 2) and `--skip-pages --wait 0` (36 passed, exit 0).
+- `aws-watch.mjs` against the mock while toggling baseline -> payments scaled state -> baseline: recorded baseline, `NODE +`, `PODS payments 1 -> 2`, `POD +`, `HPA payments 1/1 -> 2/2`, Kubernetes events, `NODE -`, `HPA 2/2 -> 1/1`, `BASELINE RESTORED`, wrote valid JSON evidence, and auto-stopped with `--stop-on-baseline`. A separate stop-file test confirmed graceful stop with evidence.
+- `aws-live-run.ps1` rehearsed against the mock: (a) smoke + watcher + k6 products (`HoldSeconds=1`) with no scale-out: smoke passed, k6 passed (82s, 2 VUs, thresholds met), watcher stopped on stop-file and wrote evidence, exit 0; (b) `-SkipSmoke -SkipBrowser` with the mock toggled scaled then baseline during k6: timeline recorded `NODE +` and `NODE -`, HPA/pod transitions and events, watcher auto-stopped, exit 0. The browser step was not run inside the orchestrator during these mock rehearsals; it is exercised separately (see below).
+- k6 script inspected with `HOLD_SECONDS=360`, `PEAK_VUS=160`: products stages include a 6m0s hold at 160 VUs; checkout scenario duration stretches to match. `run.ps1` parsed `-HoldSeconds` and printed the effective hold; the Playwright-independent k6 rehearsal through the orchestrator sent 323 product requests with 0 failed requests.
+- Browser script (`aws-browser-check.mjs`, Playwright 1.61.1 from the global install, headless Chromium): local mock Pages + mock API serving the actual built React dist. Full run passed 27 checks, 0 failed, exit 0, with exactly one real order, receipt Paid, order id, `mock_` payment reference, Ops link to the API origin, 7 charts Prometheus live, and clean page/API error checks. `--skip-checkout` passed 20 checks with 0 orders; `--skip-pages` passed 15; `--skip-ops` passed 13 with 1 order. Negative paths behaved: wrong creds exit 1 (401 boundary, dashboard skipped), API down exit 1 at readiness, stale empty Pages config exit 1 with redeploy hint, bogus `PLAYWRIGHT_MODULE` exit 2, missing creds/auth file/invalid URL/unknown option/`--password` exit 2; passwords and Authorization headers never appeared in captured output. An independent ops-only run against a separate mock API and the built dashboard passed 15/15 after a KPI label casing fix (CSS renders labels uppercase; the script now reads raw text). Caveat: no live AWS HTTPS/HAProxy/Pages was exercised; `--headed`, Prometheus-unavailable/stale states and error/empty log states were not exercised in a browser. Temp mock files and screenshots were deleted. None of this is a substitute for the live run.
+- Not validated live: anything that requires the real AWS cluster, real Prometheus/metrics-server data, real HAProxy hardware, real Let's Encrypt TLS, real GitHub Pages deployment for the new API hostname, and real EC2 scale-out timing. Those are exactly what the live sequence is for.

@@ -15,6 +15,8 @@
 //   CHECKOUT_DURATION     duration for MODE=checkout (default 60s)
 //   CHECKOUT_PRODUCT_ID   product purchased by the checkout scenario
 //   REQUEST_TIMEOUT       per-request timeout (default 10s)
+//   HOLD_SECONDS          seconds to hold PEAK_VUS in the products scenario (default 75;
+//                         use 360 for the AWS node-scale run so a new VPS has time to join)
 //
 // Run with: powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1
 import http from 'k6/http';
@@ -25,6 +27,7 @@ const MODE = (__ENV.MODE || 'load').toLowerCase();
 const REQUEST_TIMEOUT = __ENV.REQUEST_TIMEOUT || '10s';
 const THINK_TIME_MS = envNumber('THINK_TIME_MS', 100, 0);
 const PEAK_VUS = envNumber('PEAK_VUS', 80, 1);
+const HOLD_SECONDS = envNumber('HOLD_SECONDS', 75, 0);
 const CHECKOUT_DURATION = __ENV.CHECKOUT_DURATION || '60s';
 // Braided USB-C Cable (initialStock 60 in packages/contracts/src/catalog.ts): highest stock, so the
 // low default checkout rate can run many times before exhausting it. Override with CHECKOUT_PRODUCT_ID.
@@ -64,13 +67,14 @@ const CHECKOUT_ACTIVE =
 const CHECKOUT_RATE_PER_MINUTE = Math.max(1, Math.round(CHECKOUT_RATE * 60));
 
 function productsStages() {
-  return [
+  const stages = [
     { duration: '15s', target: Math.max(1, Math.round(PEAK_VUS * 0.15)) },
     { duration: '25s', target: Math.max(2, Math.round(PEAK_VUS * 0.5)) },
     { duration: '20s', target: PEAK_VUS },
-    { duration: '75s', target: PEAK_VUS },
-    { duration: '20s', target: 0 },
   ];
+  if (HOLD_SECONDS > 0) stages.push({ duration: `${HOLD_SECONDS}s`, target: PEAK_VUS });
+  stages.push({ duration: '20s', target: 0 });
+  return stages;
 }
 
 function buildScenarios() {
@@ -102,7 +106,8 @@ function buildScenarios() {
       executor: 'constant-arrival-rate',
       exec: 'checkout',
       startTime: MODE === 'checkout' ? '0s' : '25s',
-      duration: MODE === 'checkout' ? CHECKOUT_DURATION : '105s',
+      // In load mode checkout traffic covers the ramp and the hold, ending 5s before ramp-down.
+      duration: MODE === 'checkout' ? CHECKOUT_DURATION : `${HOLD_SECONDS + 30}s`,
       rate: CHECKOUT_RATE_PER_MINUTE,
       timeUnit: '1m',
       preAllocatedVUs: 2,
@@ -178,7 +183,7 @@ function checkCheckoutResponse(response) {
 
 export function setup() {
   console.log(
-    `k6 config: baseUrl=${BASE_URL} mode=${MODE} peakVus=${PEAK_VUS} thinkTimeMs=${THINK_TIME_MS} ` +
+    `k6 config: baseUrl=${BASE_URL} mode=${MODE} peakVus=${PEAK_VUS} thinkTimeMs=${THINK_TIME_MS} holdSeconds=${HOLD_SECONDS} ` +
       `checkoutRate=${CHECKOUT_ACTIVE ? CHECKOUT_RATE + '/s (' + CHECKOUT_RATE_PER_MINUTE + '/min)' : 'off'} ` +
       `checkoutProduct=${CHECKOUT_PRODUCT_ID}`,
   );

@@ -509,27 +509,35 @@ Browser verification on `https://davidk4leido5.github.io/ecommerce-aws-gcp-azure
 3. Stock badges update and the cart clears.
 4. Optional: open DevTools -> Network and confirm API requests go to `https://api.<eip>.sslip.io`, not the Pages host, with a valid certificate and no CORS errors.
 
-Optional HPA load test from your laptop (consumes no stock with `-CheckoutRate 0`):
+Before any load, run the prepared readiness gate and browser acceptance from your laptop. The full sequence, timings, pass criteria and open decisions are in [docs/aws-test-plan.md](aws-test-plan.md); the scripts read the generated outputs/credentials automatically. The fastest path is the one-command orchestrator, which runs the smoke gate, browser acceptance, watcher, node-scale k6 and scale-in wait in order and writes logs and JSON evidence under `infra/aws/generated/live-test-<timestamp>/`:
 
-```bash
-cd infra/aws/terraform
-API=$(terraform output -raw api_base_url)
-cd ../../..
-powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -BaseUrl "$API" -CheckoutRate 0
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File infra/qa/aws-live-run.ps1
 ```
 
-Watch `kubectl -n ecommerce get hpa,pods` on the manager. On the local stack expect gateway 1 -> 2 and inventory up to 3, then a return to 1/1. On AWS the overlay uses higher requests (500m), HPA max 2 for all three services, and one app pod per micro VPS (required anti-affinity), so the same run starts pod scale-out inside the service's pool; for EC2 worker scaling run the heavier node-scale profile below.
+The individual stages can also be run manually:
 
-Node (EC2) scale-out load test from your laptop (AWS only; no checkout traffic, so stock is untouched):
-
-```bash
-cd infra/aws/terraform
-API=$(terraform output -raw api_base_url)
-cd ../../..
-powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -BaseUrl "$API" -Mode products -PeakVus 160 -ThinkTimeMs 50 -CheckoutRate 0
+```powershell
+node infra/qa/aws-smoke.mjs --wait 480        # read-only gate; waits for backend, Prometheus and Pages config
+node infra/qa/aws-browser-check.mjs           # live Pages storefront checkout + /ops/ dashboard with Basic Auth
 ```
 
-While it runs, watch on the manager (workload commands use the workload kubeconfig; CAPI/autoscaler commands use the manager's default kubeconfig, as shown in section 5). Intended sequence: for a service under load (for example payments), its HPA asks for 2 replicas when pod CPU passes 60% of the 500m request; the 2nd pod stays `Pending` because required anti-affinity forbids sharing the first micro VPS; Cluster Autoscaler raises that pool's MachineDeployment (`payments-md`, `gateway-md` or `inventory-md`) 1 -> 2; CAPA launches a new `t3.micro`; the node registers with that service's label; the Pending pod becomes Running. `kubectl get pods -o wide` should show each service's pods on distinct nodes labelled for that pool. Workers go 4 -> 5, 6 or 7 depending on how many pools were pushed; only pools whose pods went Pending grow. After the run ends, HPAs return to 1/1, Cluster Autoscaler drains the extra node(s) and CAPA terminates the extra EC2 after roughly 2 unneeded minutes. If no pod goes Pending, the load was not high enough: raise `-PeakVus` or lower `-ThinkTimeMs` and repeat. If the 2nd pod is Pending but no MachineDeployment changes, inspect Cluster Autoscaler logs (section 5); if a pod stays Pending after a node joins, check the node's `ecommerce.microservice` label and the required anti-affinity. This is a stress profile, so k6 may report elevated latency while new VPS join. The node-scale path has not yet been verified live; expect to tune `PeakVus`, requests/limits and HPA targets once against the real cluster.
+`aws-smoke.mjs` fails unless the public routes stay public, `/ops/` and `/api/ops/*` return 401 without credentials and 200 with them, the React SPA bundles are served, the overview reports the expected pools/types/placement/HPAs, Prometheus returns app samples, pod logs stream for all three services, CORS allows the Pages origin, and the Pages artifact uses the new API base with `/ops/` redirecting to the API origin. Run `node infra/qa/aws-smoke.mjs --skip-pages --wait 0` after traffic for a fast telemetry-only recheck.
+
+Node (EC2) scale-out load test from your laptop (AWS only; no checkout traffic, so stock is untouched). Start the watcher in one terminal first; it records the autoscaling timeline and writes JSON evidence under `infra/aws/generated/`:
+
+```powershell
+node infra/qa/aws-watch.mjs --duration 900
+```
+
+```powershell
+$API = ((Get-Content .\infra\aws\generated\aws-outputs.env | Select-String '^API_BASE_URL=').Line -split '=', 2)[1]
+powershell -NoProfile -ExecutionPolicy Bypass -File infra/load/run.ps1 -BaseUrl $API -Mode products -PeakVus 160 -ThinkTimeMs 50 -HoldSeconds 360 -CheckoutRate 0
+```
+
+`-HoldSeconds 360` holds peak load for 6 minutes instead of the 75-second default. That matters on AWS: HPA reacts quickly, but a new VPS still has to launch, boot, join and become Ready; a 75-second hold could end before the second pod is Running. `-Mode products` hits `GET /api/products`, so it exercises gateway and inventory, not payments. To exercise the payments HPA/pool you would need real checkout traffic; that is optional and consumes stock, so it is deferred by default (see the test plan; `-Mode checkout -CheckoutRate 0.5 -CheckoutDuration 60s` is the cautious attempt).
+
+While it runs, watch on the manager (workload commands use the workload kubeconfig; CAPI/autoscaler commands use the manager's default kubeconfig, as shown in section 5). Intended sequence: for each service whose pod CPU passes 60% of the 500m request (gateway and/or inventory with products load), its HPA asks for 2 replicas; the 2nd pod stays `Pending` because required anti-affinity forbids sharing the first micro VPS; Cluster Autoscaler matches the pod's nodeSelector to that service's pool and raises its MachineDeployment 1 -> 2; CAPA launches a new `t3.micro`; kubeadm joins it with the service's label; the Pending pod becomes Running on the new node. `kubectl get pods -o wide` should show each service's pods on distinct nodes labelled for that pool. Workers go 4 -> 5, 6 or 7 depending on how many pools were pushed; only pools whose pods went Pending grow. After the run ends, HPAs return to 1/1, Cluster Autoscaler drains the extra node(s) and CAPA terminates the extra EC2 after roughly 2 unneeded minutes. The watcher prints `HPA`, `NODE +`, `PODS`, `POD +`, `NODE -` and Kubernetes event lines as they happen; the JSON file is the evidence. If no HPA change appears after about 2 minutes at peak, raise `-PeakVus` (for example 220 to 260) or lower `-ThinkTimeMs` and repeat one run at a time. If a second pod is Pending but no MachineDeployment changes, inspect Cluster Autoscaler logs (section 5); if a pod stays Pending after a node joins, check the node's `ecommerce.microservice` label and the required anti-affinity. k6 may report elevated latency while new VPS join; thresholds tolerate a few transient errors during scale-out. The node-scale path has not yet been verified live; this prepared test is how we validate and tune it.
 
 ## 9. One-command lifecycle: `aws-down.sh` and `aws-up.sh`
 
