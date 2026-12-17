@@ -54,9 +54,10 @@ patches:
         path: /spec/template/spec/containers/0/imagePullPolicy
         value: Always
 
-  # Storefront is hosted on GitHub Pages and calls the API through CloudFront (HTTPS).
-  # Default origin is the project Pages origin; deploy-app.sh overrides this at deploy time
-  # when GITHUB_PAGES_ORIGIN in aws-outputs.env differs from the default.
+  # Storefront is hosted on GitHub Pages and calls the API directly over HTTPS at
+  # API_BASE_URL (manager HAProxy :443 with a Let's Encrypt cert for API_HOSTNAME).
+  # Default origin is the project Pages origin; deploy-app.sh overrides this at deploy
+  # time when GITHUB_PAGES_ORIGIN in aws-outputs.env differs from the default.
   - target:
       group: apps
       version: v1

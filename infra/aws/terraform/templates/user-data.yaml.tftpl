@@ -20,6 +20,9 @@ packages:
   - postgresql-client
   - iptables
   - conntrack
+  - certbot
+  - openssl
+  - python3
 write_files:
   - path: /etc/ecommerce/manager.env
     owner: root:root
@@ -41,6 +44,16 @@ write_files:
     permissions: '0644'
     content: |
       ${replace(chomp(haproxy_cfg_template), "\n", "\n      ")}
+  - path: /etc/letsencrypt/renewal-hooks/deploy/haproxy-api-cert.sh
+    owner: root:root
+    permissions: '0755'
+    content: |
+      ${replace(chomp(haproxy_cert_deploy), "\n", "\n      ")}
+  - path: /etc/systemd/system/acme-webroot.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      ${replace(chomp(acme_webroot_service), "\n", "\n      ")}
   - path: /etc/systemd/system/eip-loopback.service
     owner: root:root
     permissions: '0644'

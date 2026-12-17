@@ -3,7 +3,7 @@
 # ---------------------------------------------------------------------------
 
 variable "aws_region" {
-  description = "AWS region for all regional resources (VPC, EC2, RDS, EIP, budget). CloudFront is global."
+  description = "AWS region for all resources (VPC, EC2, EIP, RDS, budget)."
   type        = string
   default     = "ap-southeast-1"
 
@@ -339,11 +339,34 @@ variable "existing_rds_master_username" {
 }
 
 # ---------------------------------------------------------------------------
-# CloudFront + storefront origin
+# Self-hosted HTTPS API on the manager (HAProxy :443 + Let's Encrypt via certbot)
+# and storefront origin
 # ---------------------------------------------------------------------------
 
+variable "api_hostname" {
+  description = "Public hostname for the API served by HAProxy on the manager (:443, Let's Encrypt certificate). Leave empty for the default api.<EIP-with-dashes>.sslip.io, which sslip.io wildcard DNS resolves to the manager Elastic IP automatically (no DNS setup). Set your own lowercase FQDN (for example api.example.com) and point its A record at MANAGER_PUBLIC_IP to use a custom domain; Let's Encrypt issues a certificate for this exact name."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.api_hostname == "" || (length(var.api_hostname) <= 253 && can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?([.][a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$", var.api_hostname)))
+    error_message = "api_hostname must be empty (default sslip.io hostname) or a lowercase DNS name with at least one dot, such as api.example.com (no scheme, port or path)."
+  }
+}
+
+variable "acme_email" {
+  description = "Contact email for Let's Encrypt registration and expiry notices. Leave empty to fall back to budget_alert_email; if both are empty, terraform plan/apply fails because Let's Encrypt requires a contact email."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.acme_email == "" || can(regex("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}$", var.acme_email))
+    error_message = "acme_email must be empty or a valid email address such as you@example.com."
+  }
+}
+
 variable "github_pages_origin" {
-  description = "Origin of the static storefront on GitHub Pages (scheme + host, no trailing slash). Exported as GITHUB_PAGES_ORIGIN and intended for the gateway CORS_ORIGINS."
+  description = "Origin of the static storefront on GitHub Pages (scheme + host, no trailing slash). Exported as GITHUB_PAGES_ORIGIN and intended for the gateway CORS_ORIGINS; the Pages site calls the API at API_BASE_URL."
   type        = string
   default     = "https://davidk4leido5.github.io"
 
@@ -353,45 +376,34 @@ variable "github_pages_origin" {
   }
 }
 
-variable "cloudfront_price_class" {
-  description = "CloudFront price class. PriceClass_All is the default; PriceClass_200 or PriceClass_100 can reduce cost."
-  type        = string
-  default     = "PriceClass_All"
-
-  validation {
-    condition     = contains(["PriceClass_100", "PriceClass_200", "PriceClass_All"], var.cloudfront_price_class)
-    error_message = "cloudfront_price_class must be PriceClass_100, PriceClass_200 or PriceClass_All."
-  }
-}
-
 # ---------------------------------------------------------------------------
 # Optional AWS Budget
 # ---------------------------------------------------------------------------
 
 variable "enable_budget" {
-  description = "Enable the monthly AWS Budget when budget_alert_email is also set. With the default empty email no budget is created."
+  description = "Enable the monthly AWS Budget when budget_alert_email is set and budget_limit_usd is greater than 0. With the default empty email, or a limit of 0, no budget is created."
   type        = bool
   default     = true
 }
 
 variable "budget_alert_email" {
-  description = "Email address for AWS Budget alerts. Leave empty to skip creating the budget."
+  description = "Email address for AWS Budget alerts. Also used as the Let's Encrypt contact email (acme_email) when acme_email is empty. Leave empty to skip budget creation (then acme_email must be set)."
   type        = string
   default     = ""
 
   validation {
-    condition     = var.budget_alert_email == "" || can(regex("^[^@[:space:]]+@[^@[:space:]]+[.][^@[:space:]]+$", var.budget_alert_email))
-    error_message = "budget_alert_email must be empty or a valid email address."
+    condition     = var.budget_alert_email == "" || can(regex("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}$", var.budget_alert_email))
+    error_message = "budget_alert_email must be empty or a valid email address such as you@example.com."
   }
 }
 
 variable "budget_limit_usd" {
-  description = "Monthly AWS Budget limit in USD (account-wide COST budget). Alerts fire at 80% actual and 100% forecasted."
+  description = "Monthly AWS Budget limit in USD (account-wide COST budget). Alerts fire at 80% actual and 100% forecasted. Set to \"0\" to skip creating the budget (AWS Budgets requires a positive limit; useful to keep budget_alert_email for ACME while opting out of budget creation)."
   type        = string
   default     = "100"
 
   validation {
     condition     = can(regex("^[0-9]+([.][0-9]{1,2})?$", var.budget_limit_usd))
-    error_message = "budget_limit_usd must be a positive number such as 100 or 100.50."
+    error_message = "budget_limit_usd must be a non-negative number such as 100 or 100.50 (0 disables budget creation)."
   }
 }

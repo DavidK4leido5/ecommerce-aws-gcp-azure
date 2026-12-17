@@ -1,11 +1,18 @@
 # Manager EC2 instance: Ubuntu 24.04 LTS arm64 (t4g.medium) running K3s (CAPI
-# management cluster), HAProxy, Helm, AWS CLI v2, psql client and the CAPI
-# tooling prerequisites. The instance profile is attached before boot so CAPA
+# management cluster), HAProxy (public HTTPS :443 + HTTP :80 ACME/redirect + :6443
+# pass-through), certbot (Let's Encrypt), Helm, AWS CLI v2, psql client and the
+# CAPI tooling prerequisites. The instance profile is attached before boot so CAPA
 # controllers can call AWS via IMDS (hop limit 2) and SSM can register.
+#
+# The Elastic IP is allocated BEFORE the instance (separate aws_eip +
+# aws_eip_association) so its public IP is available to user_data: the default
+# API hostname api.<EIP-with-dashes>.sslip.io and the ACME/certbot bootstrap need
+# it. The association itself is created right after the instance; bootstrap waits
+# for IMDS public-ipv4 == MANAGER_PUBLIC_IP before requesting a certificate.
 #
 # User data is rendered from templates/ and files/ in this module and delivered
 # gzip+base64 encoded (EC2 user data is limited to 16 KB; the rendered YAML is
-# larger because it embeds the bootstrap and HAProxy sync scripts).
+# larger because it embeds the bootstrap, HAProxy sync and certbot deploy hook).
 
 # Current Canonical Ubuntu 24.04 LTS arm64 (ebs-gp3) AMI. The name pattern matches
 # the official image names published by Canonical (owner 099720109477), e.g.
@@ -62,6 +69,9 @@ locals {
     capi_namespace     = local.capi_namespace
     manager_public_ip  = aws_eip.manager.public_ip
     manager_public_dns = aws_eip.manager.public_dns
+    api_hostname       = local.api_hostname
+    api_base_url       = local.api_base_url
+    acme_email         = local.acme_email
     k3s_version        = var.manager_k3s_version
     k3s_api_port       = local.k3s_api_port
     helm_version       = var.manager_helm_version
@@ -80,12 +90,28 @@ locals {
     bootstrap_script     = file("${path.module}/files/bootstrap.sh")
     haproxy_sync_script  = file("${path.module}/files/haproxy-sync.sh")
     haproxy_cfg_template = file("${path.module}/files/haproxy.cfg.tmpl")
+    haproxy_cert_deploy  = file("${path.module}/files/haproxy-cert-deploy.sh")
+    acme_webroot_service = file("${path.module}/files/acme-webroot.service")
     eip_loopback_service = file("${path.module}/files/eip-loopback.service")
     haproxy_sync_service = file("${path.module}/files/haproxy-sync.service")
     haproxy_sync_timer   = file("${path.module}/files/haproxy-sync.timer")
     k3s_config           = local.k3s_config
     kubeconfig_profile   = file("${path.module}/files/kubeconfig.sh")
   })
+}
+
+# Elastic IP: allocated before the instance so its public IP/DNS and the default
+# API hostname (api.<EIP-with-dashes>.sslip.io) can be embedded in user_data.
+# Associated with the instance right after it is created; bootstrap waits for the
+# association via IMDS before certbot runs.
+resource "aws_eip" "manager" {
+  domain = "vpc"
+
+  tags = {
+    Name = "${local.name_prefix}-manager-eip"
+  }
+
+  depends_on = [aws_internet_gateway.this]
 }
 
 resource "aws_instance" "manager" {
@@ -132,6 +158,7 @@ resource "aws_instance" "manager" {
   }
 
   depends_on = [
+    aws_eip.manager,
     aws_iam_instance_profile.manager,
     aws_iam_role_policy_attachment.manager,
     aws_internet_gateway.this,
@@ -140,24 +167,18 @@ resource "aws_instance" "manager" {
   ]
 
   lifecycle {
-    # The Ubuntu AMI is resolved from SSM at apply time; a newly published AMI
+    # Let's Encrypt needs a contact email. acme_email falls back to
+    # budget_alert_email; fail the plan clearly when both are empty.
+    precondition {
+      condition     = local.acme_email != ""
+      error_message = "Let's Encrypt requires a contact email: set acme_email in terraform.tfvars, or set budget_alert_email (acme_email falls back to it)."
+    }
+
+    # The Ubuntu AMI is resolved from aws_ami at apply time; a newly published AMI
     # must not silently replace the manager (which would wipe K3s/CAPI state).
     # To pick up a new AMI: terraform apply -replace=aws_instance.manager.
     ignore_changes = [ami]
   }
-}
-
-# Elastic IP: public IPv4 for SSH, the CloudFront origin (public DNS) and the
-# workload control-plane endpoint (public DNS, mapped to the private IP inside
-# the VPC by /etc/hosts on the nodes and on the manager).
-resource "aws_eip" "manager" {
-  domain = "vpc"
-
-  tags = {
-    Name = "${local.name_prefix}-manager-eip"
-  }
-
-  depends_on = [aws_internet_gateway.this]
 }
 
 resource "aws_eip_association" "manager" {

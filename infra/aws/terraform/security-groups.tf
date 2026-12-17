@@ -1,29 +1,28 @@
 # Security groups. Simple, explicit rules for the learning demo:
-#   manager SG  - all traffic from the VPC + itself, SSH from admin_cidr, HTTP 80
-#                 from CloudFront's origin-facing prefix list (+ admin_cidr for
-#                 debugging), 6443 from admin_cidr for optional direct API checks.
+#   manager SG  - all traffic from the VPC + itself; SSH 22 and workload API 6443
+#                 from admin_cidr; HTTP 80 and HTTPS 443 from 0.0.0.0/0.
+#                 :443 is the public API endpoint (Let's Encrypt TLS terminated by
+#                 HAProxy) used by GitHub Pages browsers, and :80 is needed for
+#                 Let's Encrypt HTTP-01 validation (plus 301 redirect to HTTPS).
 #   workload SG - all traffic from the VPC + itself (Calico/IPIP/VXLAN, etcd,
 #                 kubelet, kube-proxy, NodePorts), SSH 22 from admin_cidr.
 #                 CAPI attaches this single SG to every workload node via
 #                 AWSCluster.spec.network.securityGroupOverrides (all 4 roles).
 #   RDS SG      - 5432 from the manager SG and the workload SG only.
-# All SGs allow all egress (image pulls, AWS APIs, CloudFront origin is inbound).
+# All SGs allow all egress (image pulls, AWS APIs, package installs).
 #
-# `admin_cidr` gets 6443 on the manager for optional direct API debugging; normal
-# bootstrap traffic is manager<->nodes over VPC private IPs (nodes map
-# MANAGER_PUBLIC_DNS to MANAGER_PRIVATE_IP in /etc/hosts; the manager's EIP is on
-# loopback so CAPI controller pods reach the public endpoint locally), so 6443
-# does NOT need to be open to 0.0.0.0/0.
-
-data "aws_ec2_managed_prefix_list" "cloudfront_origin_facing" {
-  name = "com.amazonaws.global.cloudfront.origin-facing"
-}
+# There is no CloudFront and no managed prefix list: the manager is the public
+# HTTPS edge. admin_cidr gets 6443 on the manager for optional direct API
+# debugging; normal bootstrap traffic is manager<->nodes over VPC private IPs
+# (nodes map MANAGER_PUBLIC_DNS to MANAGER_PRIVATE_IP in /etc/hosts; the manager's
+# EIP is on loopback so CAPI controller pods reach the public endpoint locally),
+# so 6443 does NOT need to be open to 0.0.0.0/0.
 
 # --- Manager ------------------------------------------------------------------
 
 resource "aws_security_group" "manager" {
   name        = "${local.name_prefix}-manager-sg"
-  description = "Manager EC2: SSH, CloudFront-facing HTTP 80, K8s API from admin, all VPC traffic"
+  description = "Manager EC2: public HTTPS/HTTP API + ACME, SSH and K8s API from admin, all VPC traffic"
   vpc_id      = aws_vpc.this.id
 
   tags = {
@@ -54,22 +53,22 @@ resource "aws_vpc_security_group_ingress_rule" "manager_ssh_admin" {
   cidr_ipv4         = var.admin_cidr
 }
 
-resource "aws_vpc_security_group_ingress_rule" "manager_http_cloudfront" {
+resource "aws_vpc_security_group_ingress_rule" "manager_http_public" {
   security_group_id = aws_security_group.manager.id
-  description       = "HTTP 80 from CloudFront origin-facing servers (CloudFront -> manager EIP -> HAProxy -> NGF)"
+  description       = "HTTP 80 from the internet: Let's Encrypt HTTP-01 challenge (/.well-known/acme-challenge/) and 301 redirect to HTTPS"
   ip_protocol       = "tcp"
-  from_port         = 80
-  to_port           = 80
-  prefix_list_id    = data.aws_ec2_managed_prefix_list.cloudfront_origin_facing.id
+  from_port         = local.haproxy_http_port
+  to_port           = local.haproxy_http_port
+  cidr_ipv4         = "0.0.0.0/0"
 }
 
-resource "aws_vpc_security_group_ingress_rule" "manager_http_admin" {
+resource "aws_vpc_security_group_ingress_rule" "manager_https_public" {
   security_group_id = aws_security_group.manager.id
-  description       = "HTTP 80 from the administrator IP for direct debugging"
+  description       = "HTTPS 443 from the internet: public API endpoint (HAProxy TLS termination with the Let's Encrypt certificate for API_HOSTNAME)"
   ip_protocol       = "tcp"
-  from_port         = 80
-  to_port           = 80
-  cidr_ipv4         = var.admin_cidr
+  from_port         = local.haproxy_https_port
+  to_port           = local.haproxy_https_port
+  cidr_ipv4         = "0.0.0.0/0"
 }
 
 resource "aws_vpc_security_group_ingress_rule" "manager_k8s_api_admin" {

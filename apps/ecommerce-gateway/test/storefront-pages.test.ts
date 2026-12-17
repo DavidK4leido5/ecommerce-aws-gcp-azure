@@ -68,19 +68,19 @@ describe('storefront API base resolution (app.js + config.js)', () => {
   });
 
   it('uses the generated GitHub Pages config to call the public API origin', () => {
-    const helpers = runStorefront({ configCode: generatedPagesConfig('https://d1234567890.cloudfront.net') });
-    expect(helpers.readApiBaseUrl()).toBe('https://d1234567890.cloudfront.net');
+    const helpers = runStorefront({ configCode: generatedPagesConfig('https://api.49-148-35-181.sslip.io') });
+    expect(helpers.readApiBaseUrl()).toBe('https://api.49-148-35-181.sslip.io');
     expect(helpers.buildApiUrl('/api/products', helpers.readApiBaseUrl())).toBe(
-      'https://d1234567890.cloudfront.net/api/products',
+      'https://api.49-148-35-181.sslip.io/api/products',
     );
     expect(helpers.buildApiUrl('/api/checkout', helpers.readApiBaseUrl())).toBe(
-      'https://d1234567890.cloudfront.net/api/checkout',
+      'https://api.49-148-35-181.sslip.io/api/checkout',
     );
   });
 
   it('trims whitespace and trailing slashes from a configured apiBaseUrl', () => {
-    const helpers = runStorefront({ configCode: generatedPagesConfig(' https://d1234567890.cloudfront.net/// ') });
-    expect(helpers.readApiBaseUrl()).toBe('https://d1234567890.cloudfront.net');
+    const helpers = runStorefront({ configCode: generatedPagesConfig(' https://api.49-148-35-181.sslip.io/// ') });
+    expect(helpers.readApiBaseUrl()).toBe('https://api.49-148-35-181.sslip.io');
 
     const withBasePath = runStorefront({ configValue: { apiBaseUrl: 'https://api.example.com/gateway/' } });
     expect(withBasePath.buildApiUrl('/api/products', withBasePath.readApiBaseUrl())).toBe(

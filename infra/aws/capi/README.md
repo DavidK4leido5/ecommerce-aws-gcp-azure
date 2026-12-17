@@ -2,14 +2,15 @@
 
 Self-managed Kubernetes on AWS for the ecommerce showcase. Terraform (owned by
 aws-infra-dev under `infra/aws/terraform`) creates the VPC, public subnets, manager EC2
-(K3s + HAProxy), security groups, RDS PostgreSQL and CloudFront; this directory and
-`infra/aws/scripts` turn that infrastructure into a CAPI-managed workload cluster and
-deploy the ecommerce apps onto it.
+(K3s + HAProxy + certbot/Let's Encrypt), security groups and RDS PostgreSQL; this
+directory and `infra/aws/scripts` turn that infrastructure into a CAPI-managed workload
+cluster and deploy the ecommerce apps onto it, exposed as **self-hosted HTTPS** on the
+manager (the API is served directly by HAProxy; no CDN or AWS load balancer is involved).
 
 All commands below are run **on the manager EC2 instance** as the `ubuntu` user from a
-clone of this repository, except Terraform itself (run locally) and the GitHub Pages
-workflow. The AWS CLI on the manager uses the instance profile; no access keys are
-needed.
+clone of this repository, except Terraform itself (run locally), the GitHub Pages
+workflow and laptop-side verification curls. The AWS CLI on the manager uses the
+instance profile; no access keys are needed.
 
 ## Architecture
 
@@ -17,12 +18,17 @@ needed.
 GitHub Actions (images.yml) --push--> GHCR ghcr.io/davidk4leido5/ecommerce-{gateway,inventory,payments}:latest
 GitHub Actions (pages) ------------> GitHub Pages storefront (origin GITHUB_PAGES_ORIGIN)
 
-Browser -> CloudFront (HTTPS, default domain CLOUDFRONT_API_URL)
-             |
-             v  HTTP origin = MANAGER_PUBLIC_DNS:80
+Browser -> https://API_HOSTNAME  (API_BASE_URL, e.g. https://api.49-148-35-181.sslip.io)
+             |  public DNS: sslip.io default resolves to MANAGER_PUBLIC_IP;
+             |  custom api_hostname needs an A record -> MANAGER_PUBLIC_IP
+             v  Manager HAProxy :443 (TLS termination, Let's Encrypt cert for API_HOSTNAME)
 Manager EC2 (K3s v1.36.8+k3s1, arm64, Elastic IP) ------------------------------
-  - HAProxy :80   -> every workload node :30080 (NGF NodePort, externalTrafficPolicy Cluster)
+  - HAProxy :443  -> every workload node :30080 (NGF NodePort, externalTrafficPolicy Cluster)
+  - HAProxy :80   -> ACME HTTP-01 (/.well-known/acme-challenge -> local webroot helper
+                     acme-webroot.service 127.0.0.1:8080 -> /var/www/certbot)
+                     + 301 redirect to https://API_HOSTNAME<request-uri> for all other paths
   - HAProxy :6443 -> workload control-plane node :6443 (TLS passthrough)
+  - certbot + certbot.timer; cert bundle /etc/haproxy/certs/api.pem (LE fullchain+privkey)
   - K3s API on 127.0.0.1:6444
   - CAPI v1.15.0 + CAPA v2.13.1 controllers (namespaces capi-system, capa-system, ...)
   - CAPI objects in namespace "capi": Cluster/AWSCluster/KCP/MachineDeployments
@@ -36,7 +42,8 @@ Workload cluster "ecommerce-workload" (K8s v1.35.7, kubeadm on CAPA Ubuntu 24.04
   - inventory-md t4g.small  min 1 max 3
   - payments-md  t4g.small  min 1 max 1
   - add-ons: Calico v3.33.1 CNI, AWS CCM v1.35.3 (CRS), Gateway API v1.7.0,
-             NGF 2.9.2 (NodePort 30080), metrics-server chart 3.14.0, optional Cluster Autoscaler v1.35.3
+             NGF 2.9.2 (HTTP NodePort 30080, no TLS on the Gateway),
+             metrics-server chart 3.14.0, optional Cluster Autoscaler v1.35.3
   - namespace ecommerce: gateway/inventory/payments Deployments + HPAs + migration Jobs + Gateway/HTTPRoute
              |
              v  sslmode=require (5432, from workload SG)
@@ -48,7 +55,10 @@ traffic stays in the VPC. `controlPlaneEndpoint.host` is `MANAGER_PUBLIC_DNS`
 (the EIP public DNS name). The manager maps that name to `MANAGER_PRIVATE_IP` in
 `/etc/hosts` (and routes the EIP to loopback), and every workload node gets the same
 `/etc/hosts` entry in its `preKubeadmCommands`. The DNS name is also a certSAN of the
-API server, so TLS works for the endpoint from nodes, manager and laptops.
+API server, so TLS works for the control-plane endpoint from nodes, manager and laptops.
+The **API** endpoint is separate: `https://API_HOSTNAME` (default
+`api.<EIP-with-dashes>.sslip.io`) is served by HAProxy on the manager with a Let's
+Encrypt certificate; HAProxy proxies plain HTTP to NGF on the workload nodes.
 
 ## Pinned versions and why
 
@@ -62,7 +72,8 @@ API server, so TLS works for the endpoint from nodes, manager and laptops.
 | CNI | **Calico v3.33.1** | Calico v3.33 is tested against K8s 1.35/1.36/1.37; default pod CIDR 192.168.0.0/16 matches `Cluster.spec.clusterNetwork`; no VPC CIDR overlap (VPC 10.30.0.0/16, services 10.96.0.0/12). |
 | AWS Cloud Controller Manager | **v1.35.3** | External CCM required for `cloud-provider: external` kubelets (see below); image tag matches workload K8s 1.35. Applied once by `ClusterResourceSet` `crs-ccm`. |
 | Gateway API CRDs | **v1.7.0** | Same version exercised locally by `infra/scripts/install-addons.ps1`; required by NGF 2.9.2. |
-| NGINX Gateway Fabric | chart **2.9.2** | Same version as the local stack. Data-plane Service forced to NodePort 30080 with `externalTrafficPolicy: Cluster`. |
+| NGINX Gateway Fabric | chart **2.9.2** | Same version as the local stack. Data-plane Service forced to NodePort 30080 with `externalTrafficPolicy: Cluster`; Gateway stays HTTP-only behind HAProxy :443. |
+| API TLS / ACME | **certbot** (Ubuntu package) + Let's Encrypt | Manager bootstrap owns issuance/renewal; HAProxy :443 serves the LE certificate for `API_HOSTNAME`; :80 serves ACME HTTP-01 and redirects to HTTPS. Owned by Terraform/cloud-init, not by these scripts. |
 | metrics-server | chart **3.14.0** | Same version as local; `--kubelet-insecure-tls` because kubeadm kubelet serving certs are self-signed (HPA needs metrics). |
 | Cluster Autoscaler (optional) | **v1.35.3** | Matches workload K8s 1.35; CAPI cloud provider is built into the official image. Opt-in via `install-addons.sh --with-cluster-autoscaler`. |
 
@@ -91,15 +102,19 @@ profile. The CCM image is `registry.k8s.io/provider-aws/cloud-controller-manager
 
 Terraform (aws-infra-dev) owns: VPC 10.30.0.0/16, public subnets 10.30.0.0/24 + 10.30.1.0/24
 (2 AZs, public IPs, no NAT), private DB subnets, manager EC2 + EIP, SSH key pair, RDS
-PostgreSQL (private), CloudFront distribution, and the security groups.
+PostgreSQL (private), the security groups, and the manager bootstrap (K3s, Helm, AWS CLI,
+HAProxy with :80/:443/:6443, certbot + Let's Encrypt certificate/renewal). The API is
+served directly by HAProxy; there is no AWS load balancer or CDN in front of it.
 
 Required Terraform outputs (in `infra/aws/generated/aws-outputs.env`):
 `AWS_REGION`, `CLUSTER_NAME` (must be `ecommerce-workload`), `VPC_ID`,
 `PUBLIC_SUBNET_IDS` (comma-separated), `SSH_KEY_NAME`, `MANAGER_PUBLIC_IP`,
 `MANAGER_PUBLIC_DNS`, `MANAGER_PRIVATE_IP`, `WORKLOAD_SECURITY_GROUP_ID`,
+`API_BASE_URL` (`https://<API_HOSTNAME>`, no trailing slash), `API_HOSTNAME`
+(default `api.<EIP-with-dashes>.sslip.io`; e.g. `api.49-148-35-181.sslip.io`),
 `RDS_ENDPOINT`, `RDS_PORT`, `RDS_MASTER_SECRET_ARN`, `RDS_MASTER_USERNAME` (fallback),
-`GITHUB_PAGES_ORIGIN`, `CLOUDFRONT_API_URL`. The output file and everything under
-`infra/aws/generated/` are gitignored.
+`GITHUB_PAGES_ORIGIN`. The API host is addressed by `API_BASE_URL` / `API_HOSTNAME`; the
+output file and everything under `infra/aws/generated/` are gitignored.
 
 API contract with Terraform (already implemented by aws-infra-dev, verify before running):
 
@@ -115,8 +130,10 @@ API contract with Terraform (already implemented by aws-infra-dev, verify before
   `WORKLOAD_SECURITY_GROUP_ID`. CAPA then skips its own SG creation/rule reconciliation
   and attaches that SG to every control-plane and worker instance. Because it is
   listed as an *override*, CAPA does not manage its rules; Terraform owns them.
-* **Manager SG**: allows 6443 and 80 from the VPC, so nodes and HAProxy can reach the
-  manager; the manager reaches nodes on 6443/30080 via the workload SG's VPC-CIDR rule.
+* **Manager SG**: allows `tcp/80` and `tcp/443` from `0.0.0.0/0` (public Pages browsers +
+  Let's Encrypt ACME HTTP-01), `tcp/22` and `tcp/6443` from `admin_cidr` (debug/SSH), and
+  all traffic from the VPC (nodes -> manager :6443, HAProxy -> nodes :6443/:30080 via the
+  workload SG's VPC-CIDR rule). Egress is open.
 * **RDS SG**: allows 5432 from the manager SG (init-rds.sh) and the workload SG (pods).
   RDS must be in the same VPC; the user's existing default-VPC `database-1`
   (172.31.19.109) is **not** reachable from this VPC without peering or moving the
@@ -138,28 +155,53 @@ API contract with Terraform (already implemented by aws-infra-dev, verify before
 * **No AWS load balancer** is created: `AWSCluster.spec.controlPlaneLoadBalancer.loadBalancerType=disabled`
   plus an explicit `controlPlaneEndpoint` makes CAPA wait for the external endpoint
   (manager EIP:6443) instead of provisioning an NLB/ELB. This avoids extra cost and the
-  need to expose a public LB.
+  need to expose a public LB; the API is served by HAProxy on the manager instead.
 * **HAProxy sync** (cloud-init, owned by aws-infra-dev): systemd timer
   `haproxy-sync.timer` every 10s runs `haproxy-sync.sh` with
   `KUBECONFIG=/etc/rancher/k3s/k3s.yaml`, reads
   `kubectl get machines -n capi -l cluster.x-k8s.io/cluster-name=ecommerce-workload`,
-  routes `:6443` to control-plane Machines' InternalIP:6443 (TLS passthrough) and
-  `:80` to all workload Machines' InternalIP:30080. Run
+  routes `:6443` to control-plane Machines' InternalIP:6443 (TLS passthrough) and the
+  `:443` API frontend to all workload Machines' InternalIP:30080 (TCP connect health
+  checks). `:80` is static in HAProxy (ACME webroot + redirect), not a proxy to NGF. Run
   `sudo systemctl start haproxy-sync.service` once after the cluster is up if needed.
-* **CloudFront**: origin is `MANAGER_PUBLIC_DNS` over HTTP port 80. CloudFront
-  terminates HTTPS on its default domain; NGF has no TLS listener.
+* **Self-hosted HTTPS / ACME** (cloud-init, owned by aws-infra-dev): the API hostname is
+  `API_HOSTNAME` (default `api.<EIP-with-dashes>.sslip.io`; custom `api_hostname` in
+  Terraform requires an `A` record -> `MANAGER_PUBLIC_IP` and either `acme_email` or
+  `budget_alert_email`). HAProxy owns `:443` and terminates TLS with the Let's Encrypt
+  certificate for `API_HOSTNAME` (bundle `/etc/haproxy/certs/api.pem`, 0600 in a 0700
+  directory; HTTP/2 + HTTP/1.1 ALPN, TLS >= 1.2) and proxies HTTP to the workload nodes'
+  :30080. `:80` routes `/.well-known/acme-challenge/*` to the local webroot helper
+  `acme-webroot.service` (python3 `http.server` on 127.0.0.1:8080 serving
+  `/var/www/certbot`) and returns a `301` to `https://API_HOSTNAME<request-uri>` for all
+  other paths. `:6443` is unchanged. A temporary self-signed certificate is installed
+  at boot until certbot issues the LE certificate; certbot runs synchronously in manager
+  bootstrap with retries, and the installed deploy hook
+  `/etc/letsencrypt/renewal-hooks/deploy/haproxy-api-cert.sh` (from
+  `infra/aws/terraform/files/haproxy-cert-deploy.sh`) combines
+  `fullchain.pem` + `privkey.pem` into `api.pem`, validates HAProxy and reloads it on
+  issuance and renewals (`certbot.timer`). Bootstrap never fails cloud-init on ACME
+  errors: if DNS/port 80 are wrong it logs a `WARN` and keeps the self-signed cert.
+  Logs: `/var/log/ecommerce-bootstrap.log`, `/var/log/letsencrypt/letsencrypt.log`.
+  Re-run idempotently with `sudo /usr/local/sbin/ecommerce-manager-bootstrap.sh`.
+  There is no CDN caching or WAF in front of the API; the gateway CORS config is
+  unchanged and still permits `GITHUB_PAGES_ORIGIN`.
 
 ## Run order
 
 Everything after Terraform apply runs on the manager. `infra/aws/scripts/lib.sh` resolves
 the repo root and loads `infra/aws/generated/aws-outputs.env`; scripts can be invoked as
 `bash <script>` (recommended; the executable bit may not survive Windows checkouts).
+aws-ops-dev's `aws-up.sh` / `aws-down.sh` orchestrate the same step scripts in this order
+over SSH and consume the same outputs (`API_BASE_URL` / `API_HOSTNAME` included).
 
 ```bash
 # On the manager: clone the repo (or pull latest) and export nothing else.
 cd ~/ecommerce-aws-gcp-azure
 
-# 0. Preflight: outputs, tools, K3s version, HAProxy, VPC/SG, CAPA AMI, RDS TCP.
+# 0. Preflight: outputs, tools, K3s version, API_BASE_URL/API_HOSTNAME + DNS + local
+#    TLS :443/:80 + :80->HTTPS redirect + ACME cert, VPC/SG, CAPA AMI, RDS TCP.
+#    Safe to run before or after step 1; if bootstrap/certbot is still running it
+#    reports INFO with the next step instead of failing.
 bash infra/aws/capi/preflight.sh
 
 # 1. Install pinned clusterctl v1.15.0 + clusterawsadm v2.13.1, bootstrap IAM,
@@ -178,7 +220,8 @@ bash infra/aws/scripts/install-addons.sh
 # 4. Create RDS databases/users and the ecommerce DB Secrets on the workload cluster.
 bash infra/aws/scripts/init-rds.sh
 
-# 5. Apply the AWS overlay, rerun migration Jobs, wait, verify pods/HPAs/Gateway/NodePort.
+# 5. Apply the AWS overlay, rerun migration Jobs, wait, verify pods/HPAs/Gateway/NodePort
+#    and the direct-HTTPS API via HAProxy :443 (local --resolve and public API_BASE_URL).
 bash infra/aws/scripts/deploy-app.sh
 ```
 
@@ -187,10 +230,22 @@ Optional step: `bash infra/aws/scripts/install-cluster-autoscaler.sh` (or pass
 
 ### What each step does and what to expect
 
-0. **preflight.sh** - read-only checks; safe to run before or after step 1: base tools
-   present; manager K3s v1.34-v1.37; AWS caller identity; `/etc/hosts` mapping;
-   HAProxy + timer active; VPC/subnets/SG exist; a CAPA Ubuntu 24.04 AMI exists for
-   `KUBERNETES_VERSION` in `AWS_REGION`; TCP 5432 to RDS reachable from the manager.
+0. **preflight.sh** - read-only checks; safe to run before or after step 1. Base tools
+   (kubectl, helm, aws, jq, envsubst, psql, curl, getent); manager K3s v1.34-v1.37; AWS
+   caller identity; `/etc/hosts` mapping; HAProxy + `haproxy-sync.timer` (`certbot.timer`
+   reported as INFO if inactive); VPC/subnets/SG exist; a CAPA Ubuntu 24.04 AMI exists
+   for `KUBERNETES_VERSION` in `AWS_REGION`; TCP 5432 to RDS reachable from the manager.
+   **API checks**: `API_BASE_URL` must equal `https://API_HOSTNAME` (hard fail on
+   mismatch); `API_HOSTNAME` must resolve to `MANAGER_PUBLIC_IP` (sslip.io or custom A
+   record); `127.0.0.1:443` and `127.0.0.1:80` must be listening; a trusted Let's Encrypt
+   certificate for `API_HOSTNAME` must verify via
+   `curl --resolve API_HOSTNAME:443:127.0.0.1 https://API_HOSTNAME/` (no `-k`; HTTP
+   502/503 over a valid certificate is expected before the workload cluster exists and
+   does **not** fail); `http://127.0.0.1/` with `Host: API_HOSTNAME` must return `301` to
+   `https://API_HOSTNAME/`; a probe under `/.well-known/acme-challenge/` must return `404`
+   from the webroot helper (not a redirect or 5xx). If manager bootstrap/certbot is still running
+   (`pgrep -f 'cloud-init|ecommerce-manager-bootstrap|certbot'`), TLS/:443/:80 findings are INFO
+   with the next step; otherwise they are FAIL with ACME troubleshooting commands.
    CAPI/CAPA controllers, instance profiles and tools that only exist after step 1 are
    reported as INFO, not failures. If the AMI check fails it prints recent available
    versions; re-render with `KUBERNETES_VERSION=v1.35.x bash infra/aws/capi/render-cluster.sh`
@@ -236,9 +291,16 @@ Optional step: `bash infra/aws/scripts/install-cluster-autoscaler.sh` (or pass
    `infra/k8s/overlays/aws` (GHCR images + `imagePullPolicy: Always`, `CORS_ORIGINS`,
    no Postgres), waits for `migrate-gateway`/`migrate-inventory`/`migrate-payments` Jobs,
    rolls out gateway/inventory/payments, waits for NGF data plane and asserts HTTP
-   NodePort 30080, prints pods/HPAs/Gateway, and best-effort curls
-   `http://127.0.0.1/healthz` (HAProxy) and `CLOUDFRONT_API_URL/healthz`. If
-   `GITHUB_PAGES_ORIGIN` differs from `https://davidk4leido5.github.io`, it overrides
+   NodePort 30080, prints pods/HPAs/Gateway, then checks the **direct HTTPS API**:
+   * manager-local TLS path: `curl -fsS --resolve "$API_HOSTNAME:443:127.0.0.1" "https://$API_HOSTNAME/healthz"`
+     with retries (primary check: it exercises the real certificate + HAProxy :443 +
+     NodePort + gateway without public DNS/hairpin; failure is reported as a WARN with
+     TLS/HAProxy diagnostics);
+   * public path: `curl -fsS --retry 10 --retry-delay 3 --retry-all-errors "$API_BASE_URL/healthz"`,
+     falling back to `--resolve "$API_HOSTNAME:443:$MANAGER_PUBLIC_IP"` to distinguish a
+     DNS problem from an API problem (public failure is a WARN with DNS/SG hints).
+   `:80` is not health-checked because it only serves ACME and redirects to HTTPS.
+   If `GITHUB_PAGES_ORIGIN` differs from `https://davidk4leido5.github.io`, it overrides
    `CORS_ORIGINS` on the gateway Deployment.
    **Private GHCR packages**: export `GHCR_TOKEN=<PAT with read:packages>` (and optionally
    `GHCR_USERNAME`, default `davidk4leido5`) before running; the script creates
@@ -264,22 +326,78 @@ kubectl -n ecommerce get pods,hpa,gateway,svc
 kubectl -n ecommerce get svc ecommerce-gateway-nginx -o jsonpath='{.spec.ports[?(@.port==80)].nodePort}{"\n"}'  # expect 30080
 kubectl top nodes
 
-# In-cluster path: manager HAProxy -> NodePort -> NGF -> gateway
-curl -fsS http://127.0.0.1/healthz
+# Self-hosted HTTPS API on the manager: TLS + cert + NodePort + gateway
+# (manager IP is on loopback, so this resolves and connects locally; no -k)
+curl -fsS "https://$API_HOSTNAME/healthz"
+curl -fsS --resolve "$API_HOSTNAME:443:127.0.0.1" "https://$API_HOSTNAME/healthz"
 
-# Public path (CloudFront -> manager:80 -> NodePort -> gateway)
-curl -fsS "${CLOUDFRONT_API_URL%/}/healthz"
+# HTTP :80 redirects to HTTPS (and only serves ACME under /.well-known/acme-challenge/)
+curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' -H "Host: $API_HOSTNAME" http://127.0.0.1/
+
+# TLS certificate details / expiry
+echo | openssl s_client -connect "$API_HOSTNAME:443" -servername "$API_HOSTNAME" 2>/dev/null | openssl x509 -noout -subject -issuer -dates
 ```
 
-Storefront: open `GITHUB_PAGES_ORIGIN` (GitHub Pages). Browser calls the API at
-`CLOUDFRONT_API_URL`; the gateway allows that origin via `CORS_ORIGINS`. The static
-storefront's API base URL is configured by the Pages workflow (rendered from
-`CLOUDFRONT_API_URL`); redeploy Pages if the CloudFront domain changed.
+From your laptop (public internet path; replace the API hostname if custom):
+
+```bash
+curl -fsS "$API_BASE_URL/healthz"                 # 200 {"status":"ok"}
+curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' "http://$API_HOSTNAME/healthz"  # 301 https://...
+getent ahostsv4 "$API_HOSTNAME"                   # resolves to MANAGER_PUBLIC_IP
+```
+
+Storefront: open `GITHUB_PAGES_ORIGIN` (GitHub Pages). The browser calls the API at
+`API_BASE_URL` (`https://API_HOSTNAME`); the gateway allows the Pages origin via
+`CORS_ORIGINS`. Set the GitHub repository variable `API_BASE_URL` to the Terraform output
+`api_base_url` (`gh variable set API_BASE_URL --body "$API_BASE_URL"`), then re-run the
+Pages workflow. The Pages workflow renders `config.js` with `apiBaseUrl = API_BASE_URL`;
+re-run it whenever `API_HOSTNAME` / `API_BASE_URL` changes (for example after an EIP
+change changes the default sslip.io name).
+
+### TLS / DNS / ACME troubleshooting
+
+The API hostname must resolve to `MANAGER_PUBLIC_IP` and the manager must accept public
+`:80` and `:443` for Let's Encrypt HTTP-01. Default `api.<EIP-with-dashes>.sslip.io` needs
+no DNS setup; a custom `api_hostname` needs an `A` record -> `MANAGER_PUBLIC_IP` and an
+ACME email (Terraform `acme_email`, else `budget_alert_email`).
+
+```bash
+# 1. Is the certificate issued and what is HAProxy serving?
+sudo certbot certificates
+sudo tail -100 /var/log/letsencrypt/letsencrypt.log
+sudo tail -100 /var/log/ecommerce-bootstrap.log
+curl -vk --resolve "$API_HOSTNAME:443:127.0.0.1" "https://$API_HOSTNAME/"   # exit 60 => self-signed still
+
+# 2. Does DNS point at the EIP, and are 80/443 listening/reachable?
+getent ahostsv4 "$API_HOSTNAME"                 # expect MANAGER_PUBLIC_IP
+sudo ss -lntp | grep -E ':(80|443|6443)\b'     # haproxy should own 80/443/6443
+sudo systemctl status haproxy haproxy-sync.timer certbot.timer acme-webroot.service --no-pager
+curl -sS -o /dev/null -w '%{http_code}\n' -H "Host: $API_HOSTNAME" \
+  "http://127.0.0.1/.well-known/acme-challenge/__probe__"   # expect 404, not 301/503
+
+# 3. Re-run the idempotent manager bootstrap (retries ACME + reinstalls cert hook/reload)
+sudo /usr/local/sbin/ecommerce-manager-bootstrap.sh
+
+# 4. Manual issuance + deploy hook if bootstrap logs are not enough
+sudo certbot certonly --webroot --webroot-path /var/www/certbot -d "$API_HOSTNAME" \
+  --email "<acme_email or budget_alert_email from terraform.tfvars>" --agree-tos \
+  --non-interactive --no-eff-email --keep-until-expiring
+sudo /etc/letsencrypt/renewal-hooks/deploy/haproxy-api-cert.sh
+```
+
+Common causes: DNS not pointing at `MANAGER_PUBLIC_IP` (custom `api_hostname` A record
+missing/wrong; sslip.io name derived from an old EIP); manager SG missing `tcp/80` or
+`tcp/443` from `0.0.0.0/0` (ACME HTTP-01 needs public `:80`); Let's Encrypt rate limits
+after repeated failed attempts; HAProxy reload not run after a manual certbot issuance.
+After fixing DNS or SG, wait ~1 minute and re-run bootstrap or preflight. `:80` returning
+`301` is expected; a `502/503` over a valid certificate before step 5 just means the
+workload/NGF backends are not up yet.
 
 ## Local validation performed (no AWS access)
 
 All validation used synthetic Terraform outputs (same shape as `aws-outputs.env`) and
-tools under the gitignored `.tools/` directory; no AWS/terraform command was run.
+tools under the gitignored `.tools/` directory; no AWS/terraform/curl-to-AWS command was
+run.
 
 * **Kustomize**: `kubectl kustomize infra/k8s/overlays/aws` (15 resources) and
   `.../overlays/local` (22 resources) both build. AWS output inspected for GHCR images
@@ -303,15 +421,29 @@ tools under the gitignored `.tools/` directory; no AWS/terraform command was run
 * **Scripts**: `bash -n` passes on all 9 scripts; ShellCheck v0.12.0 `-x -S warning`
   is clean on all 9. `render-cluster.sh` was exercised end-to-end with synthetic outputs
   and renders the expected endpoint, subnets, certSANs, hosts entries, SG overrides and
-  instance profiles. `preflight.sh` was exercised with mocked AWS/kubectl/systemctl and
-  passes. `init-rds.sh` was exercised end-to-end against a temporary local PostgreSQL 17
-  container with mocked `aws`/`kubectl`/`psql`: it created `gateway_db`/`inventory_db`/
-  `payments_db` owned by `gateway_app`/`inventory_app`/`payments_app`, verified DDL as
-  `gateway_app`, wrote chmod-600 credentials, created the three Kubernetes Secrets, and
-  an idempotent re-run reused the same passwords.
+  instance profiles. `preflight.sh` was exercised with mocked AWS/kubectl/systemctl/
+  curl/getent/pgrep and a mock `/etc/hosts`: (a) valid outputs + DNS->EIP + trusted TLS
+  (503 before the workload exists) + :80 301 + ACME probe 404 -> exit 0; (b) certbot
+  still running + self-signed TLS -> INFO with next step, exit 0; (c) self-signed TLS
+  after bootstrap finished -> FAIL/exit 1; (d) DNS resolving elsewhere -> FAIL/exit 1.
+  `deploy-app.sh` was run end-to-end with a mocked kubectl and curl: migrations,
+  NodePort 30080 assertion, manager-local `--resolve` healthz and public `--retry`
+  healthz all succeeded (exit 0); a mismatched `API_BASE_URL` failed fast before any
+  cluster call (exit 1). `init-rds.sh` was exercised
+  end-to-end against a temporary local PostgreSQL 17 container with mocked
+  `aws`/`kubectl`/`psql`: it created `gateway_db`/`inventory_db`/`payments_db` owned by
+  `gateway_app`/`inventory_app`/`payments_app`, verified DDL as `gateway_app`, wrote
+  chmod-600 credentials, created the three Kubernetes Secrets, and an idempotent re-run
+  reused the same passwords. No live AWS, Terraform or public Let's Encrypt request was
+  made during validation.
+* **Endpoint cleanup**: no references to the retired CDN output names remain in
+  `infra/aws/capi`, `infra/aws/scripts` (excluding aws-down/up owned by aws-ops-dev),
+  `infra/aws/addons` or `infra/k8s/overlays/aws`; scripts consume only `API_BASE_URL` /
+  `API_HOSTNAME`.
 * **Not validated live (requires AWS)**: actual EC2 provisioning, CAPA AMI lookup in
   ap-southeast-1, IAM bootstrap, RDS connectivity, HAProxy sync against real Machines,
-  NGF/Calico/CCM readiness, CloudFront propagation, GHCR visibility, and the autoscaler.
+  Let's Encrypt issuance/renewal over public :80/:443, NGF/Calico/CCM readiness, GHCR
+  visibility, and the autoscaler.
 
 ## Known limitations and open questions
 
@@ -327,28 +459,41 @@ tools under the gitignored `.tools/` directory; no AWS/terraform command was run
    region. `preflight.sh` confirms it and prints alternatives; `KUBERNETES_VERSION`
    can be overridden without editing templates. If no AMI exists at all, build a custom
    Ubuntu 24.04 AMI with image-builder or set `AWSMachineTemplate.spec.template.spec.ami.id`.
-4. **Single control plane**: 1 x t4g.medium means a control-plane replacement or AZ
+4. **Self-hosted TLS / public exposure**: HAProxy on the single manager terminates TLS
+   directly on :443 and answers ACME on :80, so the manager SG must allow `tcp/80` and
+   `tcp/443` from `0.0.0.0/0`. This replaces managed CDN TLS/WAF/caching; there is
+   no WAF or CDN in front of the API (API responses are not cached). Default
+   `api.<EIP-with-dashes>.sslip.io` depends on the public sslip.io wildcard DNS service
+   (no SLA); a custom `api_hostname` needs an `A` record -> `MANAGER_PUBLIC_IP` and an
+   ACME email. Let's Encrypt HTTP-01 requires DNS to resolve to the EIP and port 80 to be
+   publicly reachable; issuance/renewal can fail on DNS/SG mistakes or hit LE rate limits.
+   Certificates renew via `certbot.timer` (90-day LE certs); if renewal fails the cert
+   expires and browsers reject the API. Changing the EIP changes the default sslip.io
+   hostname: re-run `terraform apply`, re-issue the cert (bootstrap runs automatically),
+   update the GitHub `API_BASE_URL` variable and re-run Pages. The manager is the single
+   TLS termination point and a single point of failure for the API.
+5. **Single control plane**: 1 x t4g.medium means a control-plane replacement or AZ
    event causes API downtime until KCP recreates it. Fine for a learning/demo cluster;
    raise `KubeadmControlPlane.spec.replicas` to 3 for production (needs 3 subnets/AZs or
    multi-AZ public subnets; HAProxy tolerates multiple backends).
-5. **CAPI v1.16 removes v1beta1**: this setup uses v1beta1 core/bootstrap/control-plane
+6. **CAPI v1.16 removes v1beta1**: this setup uses v1beta1 core/bootstrap/control-plane
    objects because CAPA v2.13.1 implements the v1beta1 contract. Before upgrading CAPI
    to v1.16, move to a CAPA release implementing the v1beta2 contract and switch the
    Cluster/KCP/MachineDeployment/KubeadmConfigTemplate manifests to v1beta2.
-6. **Cluster Autoscaler** is optional and untested live. It scales MachineDeployments
+7. **Cluster Autoscaler** is optional and untested live. It scales MachineDeployments
    only (HPA scales pods first); with 3 t4g.small nodes the default 100m CPU requests
    often fit without new nodes, so scale-up may not trigger unless the cluster is busy.
    `--node-group-auto-discovery=clusterapi:namespace=capi,clusterName=ecommerce-workload`
    and the MD min/max annotations are already in the manifests.
-7. **HAProxy sync timing**: backends update every 10s from CAPI Machines' InternalIPs.
-   Right after machines appear, `:6443` may briefly return 503 until the sync tick runs
-   (`sudo systemctl start haproxy-sync.service` forces a refresh).
-8. **No EBS CSI / storage class**: the apps need no persistent volumes (RDS is external).
+8. **HAProxy sync timing**: backends update every 10s from CAPI Machines' InternalIPs.
+   Right after machines appear, `:6443` and `:443` may briefly return 503 until the sync
+   tick runs (`sudo systemctl start haproxy-sync.service` forces a refresh).
+9. **No EBS CSI / storage class**: the apps need no persistent volumes (RDS is external).
    If PVCs are added later, install the AWS EBS CSI driver and its IAM policy
    (`ControlPlane.EnableCSIPolicy` in clusterawsadm config).
-9. **cloud-init/kube-proxy**: kubeadm defaults are used for kube-proxy (iptables mode) and
-   CoreDNS; no service CIDR conflict with the VPC or Calico pod CIDR.
-10. **Node placement**: worker MachineDeployments do not set `failureDomain`, so CAPA
+10. **cloud-init/kube-proxy**: kubeadm defaults are used for kube-proxy (iptables mode) and
+    CoreDNS; no service CIDR conflict with the VPC or Calico pod CIDR.
+11. **Node placement**: worker MachineDeployments do not set `failureDomain`, so CAPA
     places all workers in the first public subnet (10.30.0.0/24); control-plane failure
     domains may spread across both public subnets. This is fine for the demo; add
     `failureDomain: ap-southeast-1a/1b` per MD to spread workers.
@@ -358,7 +503,7 @@ tools under the gitignored `.tools/` directory; no AWS/terraform command was run
 ```
 infra/aws/capi/
   README.md                      this runbook + design notes
-  preflight.sh                   read-only pre-apply checks (run on manager)
+  preflight.sh                   read-only pre-apply checks incl. API DNS/TLS/:80/:443 (run on manager)
   render-cluster.sh              envsubst render of the template -> generated/capi-rendered/cluster.yaml
   templates/cluster.yaml.tpl     Cluster, AWSCluster, KCP, AWSMachineTemplates, KubeadmConfigTemplates,
                                  MachineDeployments, CRS + AWS CCM ConfigMap
@@ -369,7 +514,7 @@ infra/aws/scripts/
   install-addons.sh              Calico, CCM/nodes wait, Gateway API, NGF, metrics-server, optional CA
   install-cluster-autoscaler.sh  optional Cluster Autoscaler on the manager
   init-rds.sh                    RDS DBs/users + ecommerce DB Secrets
-  deploy-app.sh                  AWS overlay deploy, migrations, verification
+  deploy-app.sh                  AWS overlay deploy, migrations, direct-HTTPS API verification
 infra/aws/addons/
   ngf-values.yaml                NGF 2.9.2 Helm values (NodePort 30080, externalTrafficPolicy Cluster)
   metrics-server-values.yaml     metrics-server chart 3.14.0 args (--kubelet-insecure-tls)
@@ -378,3 +523,9 @@ infra/k8s/overlays/aws/
   kustomization.yaml             AWS overlay over ../../base (GHCR images, CORS, Always pull)
 infra/aws/generated/             gitignored: aws-outputs.env, kubeconfigs, RDS app creds, addon cache
 ```
+
+HAProxy TLS/ACME, certbot, the Let's Encrypt deploy hook and the manager security groups
+live in Terraform/cloud-init (`infra/aws/terraform`, owned by aws-infra-dev); this
+directory consumes `API_BASE_URL` / `API_HOSTNAME` and the resulting HTTPS endpoint.
+Lifecycle scripts (`aws-up.sh` / `aws-down.sh`) live in `infra/aws/scripts` and are owned
+by aws-ops-dev.

@@ -1,0 +1,21 @@
+[Unit]
+Description=ACME HTTP-01 challenge webroot responder (127.0.0.1:8080 -> /var/www/certbot)
+Documentation=file:///etc/haproxy/haproxy.cfg.tmpl
+After=network.target
+Before=haproxy.service haproxy-sync.service
+
+[Service]
+Type=simple
+# Serves only the certbot webroot on loopback; HAProxy :80 routes
+# /.well-known/acme-challenge/ requests here. Runs as root so certbot-created
+# challenge files are readable regardless of permissions.
+ExecStart=/usr/bin/python3 -m http.server 8080 --bind 127.0.0.1 --directory /var/www/certbot
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

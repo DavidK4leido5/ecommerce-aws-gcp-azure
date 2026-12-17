@@ -5,9 +5,11 @@
 #
 # The base manifests define Gateway 'ecommerce-gateway' (GatewayClass nginx, HTTP :80) in
 # namespace ecommerce. NGF creates the data-plane Deployment/Service 'ecommerce-gateway-nginx'.
-# We pin that Service to NodePort 30080 (Gateway listener port 80); the manager HAProxy
-# listens on :80 and forwards to <workload-node>:30080, and CloudFront terminates HTTPS
-# on its default domain in front of the manager EIP.
+# We pin that Service to NodePort 30080 (Gateway listener port 80). NGF itself stays plain
+# HTTP; TLS is terminated in front of it on the manager by HAProxy :443 using a Let's
+# Encrypt certificate for API_HOSTNAME (default https://api.<eip-dashes>.sslip.io), which
+# proxies to every workload node's :30080. HAProxy :80 only handles ACME HTTP-01 and
+# redirects to HTTPS. There is no CDN in front of HAProxy and no TLS listener on the Gateway.
 nginx:
   service:
     type: NodePort

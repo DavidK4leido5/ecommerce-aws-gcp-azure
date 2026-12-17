@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # ecommerce-manager-bootstrap.sh - first-boot setup for the AWS manager EC2 instance.
 # Installs K3s (CAPI management cluster), Helm and AWS CLI v2; wires kubeconfig for
-# user "ubuntu" and root; enables the EIP-loopback unit and HAProxy sync timer.
+# user "ubuntu" and root; starts the local ACME webroot helper and HAProxy; obtains
+# the Let's Encrypt certificate for API_HOSTNAME (certbot webroot HTTP-01) and keeps
+# a temporary self-signed certificate as fallback if issuance cannot complete.
+# Idempotent: safe to re-run (sudo /usr/local/sbin/ecommerce-manager-bootstrap.sh)
+# after fixing DNS, port 80 reachability or rate limits.
 set -euo pipefail
 
 ENV_FILE="${ENV_FILE:-/etc/ecommerce/manager.env}"
@@ -16,8 +20,23 @@ LOG_FILE="/var/log/ecommerce-bootstrap.log"
 exec > >(tee -a "$LOG_FILE") 2>&1
 log() { printf '[bootstrap] %s %s\n' "$(date -Is)" "$*"; }
 
-log "starting manager bootstrap"
+log "starting manager bootstrap (API_HOSTNAME=$API_HOSTNAME, API_BASE_URL=$API_BASE_URL)"
 export DEBIAN_FRONTEND=noninteractive
+
+CERT_DIR="${HAPROXY_CERT_DIR:-/etc/haproxy/certs}"
+CERT_FILE="${HAPROXY_CERT_FILE:-${CERT_DIR}/api.pem}"
+ACME_WEBROOT="${ACME_WEBROOT:-/var/www/certbot}"
+LE_LINEAGE="/etc/letsencrypt/live/${API_HOSTNAME}"
+DEPLOY_HOOK="/etc/letsencrypt/renewal-hooks/deploy/haproxy-api-cert.sh"
+
+get_imds() {
+  local token value
+  token="$(curl -fsS --max-time 3 -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60" 2>/dev/null || true)"
+  if [ -n "$token" ]; then
+    value="$(curl -fsS --max-time 3 -H "X-aws-ec2-metadata-token: $token" "http://169.254.169.254/latest/meta-data/$1" 2>/dev/null || true)"
+  fi
+  printf '%s' "${value:-}"
+}
 
 # --- 1. Private IP, split-horizon /etc/hosts, EIP on loopback --------------------
 PRIVATE_IP="$(hostname -I | awk '{print $1}')"
@@ -25,15 +44,17 @@ if [ -z "$PRIVATE_IP" ]; then
   log "ERROR: could not determine private IP"
   exit 1
 fi
-log "private IP $PRIVATE_IP; public EIP $MANAGER_PUBLIC_IP; public DNS $MANAGER_PUBLIC_DNS"
+log "private IP $PRIVATE_IP; public EIP $MANAGER_PUBLIC_IP; public DNS $MANAGER_PUBLIC_DNS; API hostname $API_HOSTNAME"
 
-# Host-level split horizon: the manager resolves its own public DNS to its private IP.
+# Host-level split horizon: the manager resolves its own EIP public DNS to its private IP.
 if ! grep -qE "[[:space:]]${MANAGER_PUBLIC_DNS}([[:space:]]|$)" /etc/hosts; then
   printf '%s %s\n' "$PRIVATE_IP" "$MANAGER_PUBLIC_DNS" >> /etc/hosts
   log "added $MANAGER_PUBLIC_DNS -> $PRIVATE_IP to /etc/hosts"
 fi
 
 # Add the EIP to loopback now; eip-loopback.service repeats this on every boot.
+# This also lets the manager reach https://$API_HOSTNAME locally (sslip.io resolves
+# to the EIP, which is local) and lets CAPI controller pods reach the EIP:6443 endpoint.
 if ! ip -4 addr show dev lo | grep -q "inet ${MANAGER_PUBLIC_IP}/32"; then
   ip addr add "${MANAGER_PUBLIC_IP}/32" dev lo || true
 fi
@@ -41,7 +62,51 @@ systemctl daemon-reload
 systemctl enable eip-loopback.service || log "WARN: could not enable eip-loopback.service"
 systemctl start eip-loopback.service || log "WARN: eip-loopback.service start failed"
 
-# --- 2. K3s management cluster ---------------------------------------------------
+# Terraform creates the EIP association right after the instance. Wait until the
+# instance's public IPv4 is the EIP before requesting a certificate (Let's Encrypt
+# will connect to the EIP). Timeout is non-fatal: certbot retries later.
+eip_ready=0
+for _ in $(seq 1 30); do
+  if [ "$(get_imds public-ipv4)" = "$MANAGER_PUBLIC_IP" ]; then
+    eip_ready=1
+    break
+  fi
+  sleep 2
+done
+if [ "$eip_ready" -eq 1 ]; then
+  log "Elastic IP $MANAGER_PUBLIC_IP is associated with this instance"
+else
+  log "WARN: instance public IPv4 is not yet $MANAGER_PUBLIC_IP (EIP association still propagating); will still try certificate issuance"
+fi
+
+# --- 2. Directories, ACME webroot helper, bootstrap TLS certificate --------------
+install -d -m 0700 "$CERT_DIR"
+install -d -m 0755 "$ACME_WEBROOT" "${ACME_WEBROOT}/.well-known/acme-challenge"
+install -d -m 0755 /run/haproxy
+
+systemctl daemon-reload
+systemctl enable --now acme-webroot.service || log "WARN: could not start acme-webroot.service (ACME HTTP-01 will fail until it runs)"
+
+# HAProxy must be startable before Let's Encrypt has issued a certificate: install
+# the existing Let's Encrypt bundle if present, otherwise a temporary self-signed
+# certificate for API_HOSTNAME (valid 30 days; replaced by certbot's deploy hook).
+if [ -s "$LE_LINEAGE/fullchain.pem" ] && [ -s "$LE_LINEAGE/privkey.pem" ]; then
+  log "Let's Encrypt certificate for $API_HOSTNAME already present; installing bundle"
+  RENEWED_LINEAGE="$LE_LINEAGE" "$DEPLOY_HOOK" || log "WARN: certificate deploy hook failed"
+elif [ ! -s "$CERT_FILE" ]; then
+  log "no Let's Encrypt certificate yet; creating temporary self-signed certificate for $API_HOSTNAME"
+  ss_tmp="$(mktemp -d)"
+  openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 30 \
+    -subj "/CN=${API_HOSTNAME}" -addext "subjectAltName=DNS:${API_HOSTNAME}" \
+    -keyout "$ss_tmp/privkey.pem" -out "$ss_tmp/fullchain.pem" >/dev/null 2>&1
+  cat "$ss_tmp/fullchain.pem" "$ss_tmp/privkey.pem" > "$ss_tmp/api.pem"
+  chmod 0600 "$ss_tmp/api.pem"
+  mv -f "$ss_tmp/api.pem" "$CERT_FILE"
+  rm -rf "$ss_tmp"
+  log "temporary self-signed certificate installed at $CERT_FILE"
+fi
+
+# --- 3. K3s management cluster ---------------------------------------------------
 if [ ! -x /usr/local/bin/k3s ]; then
   log "installing K3s $K3S_VERSION"
   curl -fsSL https://get.k3s.io -o /tmp/k3s-install.sh
@@ -68,7 +133,7 @@ log "K3s API ready (127.0.0.1:${K3S_API_PORT}); $(/usr/local/bin/k3s kubectl get
 install -d -o ubuntu -g ubuntu -m 0700 /home/ubuntu/.kube
 install -o ubuntu -g ubuntu -m 0600 /etc/rancher/k3s/k3s.yaml /home/ubuntu/.kube/config
 
-# --- 3. Helm ----------------------------------------------------------------------
+# --- 4. Helm ----------------------------------------------------------------------
 if ! command -v helm >/dev/null 2>&1; then
   log "installing Helm $HELM_VERSION"
   curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-arm64.tar.gz" -o /tmp/helm.tar.gz
@@ -79,7 +144,7 @@ else
   log "Helm already installed: $(helm version --short 2>/dev/null || true)"
 fi
 
-# --- 4. AWS CLI v2 (arm64) --------------------------------------------------------
+# --- 5. AWS CLI v2 (arm64) --------------------------------------------------------
 if ! command -v aws >/dev/null 2>&1; then
   log "installing AWS CLI v2 (aarch64)"
   curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip -o /tmp/awscliv2.zip
@@ -91,7 +156,7 @@ else
   log "AWS CLI already installed: $(aws --version 2>&1)"
 fi
 
-# --- 5. SSM agent (best effort; SSH is the primary access path) -------------------
+# --- 6. SSM agent (best effort; SSH is the primary access path) -------------------
 if systemctl list-unit-files 2>/dev/null | grep -q '^snap\.amazon-ssm-agent\.amazon-ssm-agent\.service'; then
   systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent.service || log "WARN: could not start snap SSM agent"
 elif systemctl list-unit-files 2>/dev/null | grep -q '^amazon-ssm-agent\.service'; then
@@ -100,7 +165,7 @@ else
   log "SSM agent unit not present; skipping (SSH still works)"
 fi
 
-# --- 6. KUBECONFIG for login/PAM shells -------------------------------------------
+# --- 7. KUBECONFIG for login/PAM shells -------------------------------------------
 if ! grep -q '^KUBECONFIG=' /etc/environment 2>/dev/null; then
   echo 'KUBECONFIG=/home/ubuntu/.kube/config' >> /etc/environment
 fi
@@ -109,10 +174,7 @@ if [ -f /home/ubuntu/.bashrc ] && ! grep -q 'KUBECONFIG=' /home/ubuntu/.bashrc; 
   chown ubuntu:ubuntu /home/ubuntu/.bashrc
 fi
 
-# --- 7. HAProxy initial render + sync timer ---------------------------------------
-# /run/haproxy is normally created by the package tmpfiles entry; create it now so
-# the admin stats socket in haproxy.cfg works even before the first reboot.
-install -d -m 0755 /run/haproxy
+# --- 8. HAProxy initial render + sync timer ---------------------------------------
 systemctl enable haproxy || true
 systemctl daemon-reload
 if [ -x /usr/local/sbin/haproxy-sync.sh ]; then
@@ -121,8 +183,86 @@ fi
 systemctl enable --now haproxy-sync.timer
 systemctl start haproxy-sync.service || log "WARN: haproxy-sync.service start failed (timer will retry)"
 
-# --- 8. Summary -------------------------------------------------------------------
+# --- 9. Let's Encrypt certificate for API_HOSTNAME --------------------------------
+issue_le_certificate() {
+  if [ -s "$LE_LINEAGE/fullchain.pem" ] && [ -s "$LE_LINEAGE/privkey.pem" ]; then
+    log "Let's Encrypt certificate for $API_HOSTNAME already exists; reinstalling bundle"
+    RENEWED_LINEAGE="$LE_LINEAGE" "$DEPLOY_HOOK" || log "WARN: certificate deploy hook failed"
+    return 0
+  fi
+
+  # A certificate can only be issued if the hostname resolves to this instance's EIP.
+  resolved=""
+  dns_ok=0
+  for _ in $(seq 1 12); do
+    resolved="$(getent ahostsv4 "$API_HOSTNAME" 2>/dev/null | awk '{print $1}' | sort -u | head -1 || true)"
+    if [ "$resolved" = "$MANAGER_PUBLIC_IP" ]; then
+      dns_ok=1
+      break
+    fi
+    sleep 5
+  done
+  if [ "$dns_ok" -ne 1 ]; then
+    log "WARN: $API_HOSTNAME resolves to '${resolved:-<none>}' but MANAGER_PUBLIC_IP is $MANAGER_PUBLIC_IP. Skipping Let's Encrypt issuance; HAProxy keeps the temporary self-signed certificate. Point DNS at the EIP (or clear api_hostname for the sslip.io default) and re-run: sudo /usr/local/sbin/ecommerce-manager-bootstrap.sh"
+    return 0
+  fi
+
+  # Confirm HAProxy :80 serves the ACME challenge path locally (404 for a probe token
+  # once the acme-webroot helper is reachable) before spending Let's Encrypt attempts.
+  acme_ready=0
+  code=""
+  for _ in $(seq 1 10); do
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "Host: $API_HOSTNAME" "http://127.0.0.1/.well-known/acme-challenge/__bootstrap_probe__" || true)"
+    if [ "$code" = "404" ]; then
+      acme_ready=1
+      break
+    fi
+    sleep 2
+  done
+  if [ "$acme_ready" -ne 1 ]; then
+    log "WARN: local ACME path through HAProxy :80 returned '${code:-<none>}' (expected 404 for a probe token). Check haproxy and acme-webroot.service, then re-run this script. Keeping the temporary self-signed certificate."
+    return 0
+  fi
+
+  if ! command -v certbot >/dev/null 2>&1; then
+    log "WARN: certbot is not installed; keeping the temporary self-signed certificate (apt-get install -y certbot, then re-run)"
+    return 0
+  fi
+
+  attempts=3
+  for i in $(seq 1 "$attempts"); do
+    log "requesting Let's Encrypt certificate for $API_HOSTNAME (attempt $i/$attempts; contact email $ACME_EMAIL)"
+    if certbot certonly --webroot --webroot-path "$ACME_WEBROOT" --domain "$API_HOSTNAME" \
+      --email "$ACME_EMAIL" --agree-tos --non-interactive --no-eff-email --keep-until-expiring; then
+      log "certbot succeeded; the deploy hook installed the certificate bundle and reloaded HAProxy"
+      return 0
+    fi
+    log "WARN: certbot attempt $i failed (see /var/log/letsencrypt/letsencrypt.log)"
+    if [ "$i" -lt "$attempts" ]; then
+      sleep 20
+    fi
+  done
+  log "WARN: Let's Encrypt issuance failed after $attempts attempts; HAProxy continues with the temporary self-signed certificate. Check: DNS ($API_HOSTNAME -> $MANAGER_PUBLIC_IP), tcp/80 reachable from the internet (manager SG), and /var/log/letsencrypt/letsencrypt.log. Then re-run: sudo /usr/local/sbin/ecommerce-manager-bootstrap.sh"
+  return 0
+}
+issue_le_certificate
+
+# Ubuntu's certbot package ships certbot.timer (renewals twice daily; deploy hook
+# runs automatically after each renewal).
+if systemctl list-unit-files 2>/dev/null | grep -q '^certbot\.timer'; then
+  systemctl enable --now certbot.timer || log "WARN: could not enable certbot.timer"
+else
+  log "WARN: certbot.timer unit not found; enable renewals manually (certbot renew via cron)"
+fi
+
+# --- 10. Summary ------------------------------------------------------------------
 log "bootstrap complete"
+log "API base URL : $API_BASE_URL"
+log "API hostname : $API_HOSTNAME (ACME contact: $ACME_EMAIL)"
+if [ -s "$CERT_FILE" ]; then
+  log "TLS bundle   : $(openssl x509 -in "$CERT_FILE" -noout -issuer -subject -enddate 2>/dev/null | tr '\n' ' ')"
+fi
+log "certbot timer: $(systemctl is-enabled certbot.timer 2>/dev/null || true) / $(systemctl is-active certbot.timer 2>/dev/null || true)"
 log "kubectl: $(kubectl version --client 2>/dev/null | head -1 || true)"
 log "helm   : $(helm version --short 2>/dev/null || true)"
 log "aws    : $(aws --version 2>&1 || true)"

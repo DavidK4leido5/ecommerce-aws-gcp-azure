@@ -23,11 +23,24 @@ The base manifests define Gateway `ecommerce-gateway` (GatewayClass `nginx`, HTT
   `listenerPort` (Gateway listener port 80) to the Service NodePort `port` (30080).
 * `nginx.service.externalTrafficPolicy=Cluster` - the chart default is `Local`, which
   would drop traffic on any node that does not host the NGF pod. `Cluster` lets the
-  manager HAProxy health-check and route `:80` to every workload node's `:30080`.
+  manager HAProxy health-check and route to every workload node's `:30080`.
 
-The manager HAProxy forwards `:80` to all workload Machines' InternalIP:30080; CloudFront
-terminates HTTPS in front of the manager EIP and forwards HTTP to `:80`. No TLS listener
-is configured on the Gateway.
+The API is **self-hosted HTTPS directly on the manager** (no CDN):
+
+* Manager HAProxy `:443` terminates TLS with a Let's Encrypt certificate for
+  `API_HOSTNAME` (default `api.<eip-with-dashes>.sslip.io`, `API_BASE_URL=https://<API_HOSTNAME>`)
+  and proxies HTTP to all workload Machines' InternalIP:30080. NGF keeps its HTTP :80
+  listener behind HAProxy; no TLS listener or certificate is configured on the Gateway.
+* Manager HAProxy `:80` serves ACME HTTP-01 challenges from `/var/www/certbot` and
+  returns a `301` redirect to `https://<API_HOSTNAME><request-uri>` for everything else;
+  it no longer proxies to NGF. Health checks must use HTTPS
+  (`https://$API_HOSTNAME/healthz`), not `:80`.
+* The Gateway/HTTPRoute base manifests match any hostname, so `API_HOSTNAME` works without
+  Gateway changes. CORS is unchanged: the gateway allows `GITHUB_PAGES_ORIGIN` via
+  `CORS_ORIGINS`.
+* Certificate issuance/renewal is owned by the manager cloud-init (certbot webroot +
+  deploy hook writing `/etc/haproxy/certs/api.pem`, `certbot.timer`); see
+  `infra/aws/capi/README.md` for troubleshooting and preflight checks.
 
 ## Cluster Autoscaler notes (`cluster-autoscaler.yaml`)
 

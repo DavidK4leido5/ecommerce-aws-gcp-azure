@@ -2,18 +2,16 @@
 # no AWS credentials, network calls, or state are needed and nothing is written.
 #   terraform init -backend=false && terraform test
 #
-# Verifies the output contract consumed by capi-dev/runbook and key defaults.
+# Verifies the output contract consumed by capi-dev's scripts/runbook, the
+# self-hosted HTTPS API hostname/base URL, ACME email fallback, budget gating
+# and that a user's local terraform.tfvars-like values keep working.
+# Test-level variables pin all asserted defaults because "terraform test" loads
+# terraform.tfvars automatically.
 
 mock_provider "aws" {
   mock_data "aws_availability_zones" {
     defaults = {
       names = ["ap-southeast-1a", "ap-southeast-1b", "ap-southeast-1c"]
-    }
-  }
-
-  mock_data "aws_ec2_managed_prefix_list" {
-    defaults = {
-      id = "pl-0123456789abcdef0"
     }
   }
 
@@ -26,13 +24,6 @@ mock_provider "aws" {
   mock_data "aws_ami" {
     defaults = {
       id = "ami-0123456789abcdef0"
-    }
-  }
-
-  mock_resource "aws_cloudfront_distribution" {
-    defaults = {
-      domain_name = "d111111abcdef8.cloudfront.net"
-      id          = "E1234567890ABC"
     }
   }
 
@@ -81,8 +72,8 @@ mock_provider "local" {}
 
 variables {
   # Pin the values this contract test asserts so a developer's local
-  # terraform.tfvars (different key pair name, budget email, AZ override, etc.)
-  # does not change the expected defaults under test.
+  # terraform.tfvars (different key pair name, budget email/limit, AZ override,
+  # etc.) does not change the expected defaults under test.
   aws_region           = "ap-southeast-1"
   admin_cidr           = "203.0.113.10/32"
   availability_zones   = []
@@ -93,8 +84,13 @@ variables {
   ssh_key_name         = "ec2-access-key-pair"
   ssh_private_key_path = "~/.ssh/ec2-access-key-pair.pem"
   ssh_public_key_path  = ""
+  api_hostname         = ""
+  acme_email           = ""
 }
 
+# ---------------------------------------------------------------------------
+# Default path: sslip.io API hostname, acme_email falls back to budget email
+# ---------------------------------------------------------------------------
 run "defaults_contract" {
   command = apply
 
@@ -128,9 +124,31 @@ run "defaults_contract" {
     error_message = "manager_ssh_command must use ssh_private_key_path and the manager EIP."
   }
 
+  # Self-hosted HTTPS API: default api.<EIP-with-dashes>.sslip.io, no CloudFront.
   assert {
-    condition     = output.cloudfront_api_url == "https://d111111abcdef8.cloudfront.net"
-    error_message = "cloudfront_api_url must be https://<distribution domain name>."
+    condition     = output.api_hostname == "api.203-0-113-50.sslip.io"
+    error_message = "api_hostname must default to api.<EIP-with-dashes>.sslip.io."
+  }
+
+  assert {
+    condition     = output.api_base_url == "https://api.203-0-113-50.sslip.io"
+    error_message = "api_base_url must be https://<api_hostname> with no trailing slash."
+  }
+
+  assert {
+    condition     = local.api_base_url == "https://api.203-0-113-50.sslip.io" && !endswith(local.api_base_url, "/")
+    error_message = "local.api_base_url must not have a trailing slash."
+  }
+
+  # acme_email empty -> fallback to budget_alert_email.
+  assert {
+    condition     = local.acme_email == "alerts@example.com"
+    error_message = "acme_email must fall back to budget_alert_email when empty."
+  }
+
+  assert {
+    condition     = local.budget_enabled == true
+    error_message = "budget must be enabled when enable_budget=true, email is set and limit > 0."
   }
 
   assert {
@@ -183,13 +201,14 @@ run "defaults_contract" {
     error_message = "manager_instance_id extra output must expose the manager instance."
   }
 
+  # Env file exports every contract variable plus required extras; no CloudFront.
   assert {
     condition = alltrue([
       for name in [
         "AWS_REGION", "CLUSTER_NAME", "VPC_ID", "PUBLIC_SUBNET_IDS", "PRIVATE_SUBNET_IDS",
         "SSH_KEY_NAME", "MANAGER_PUBLIC_IP", "MANAGER_PUBLIC_DNS", "MANAGER_SSH_COMMAND",
         "WORKLOAD_SECURITY_GROUP_ID", "RDS_ENDPOINT", "RDS_PORT", "RDS_MASTER_SECRET_ARN",
-        "CLOUDFRONT_API_URL", "GITHUB_PAGES_ORIGIN", "ADMIN_CIDR",
+        "API_BASE_URL", "API_HOSTNAME", "GITHUB_PAGES_ORIGIN", "ADMIN_CIDR",
         "RDS_MASTER_USERNAME", "RDS_DB_NAME", "MANAGER_PRIVATE_IP",
       ] : strcontains(local.aws_outputs_env, "export ${name}='")
     ])
@@ -197,8 +216,18 @@ run "defaults_contract" {
   }
 
   assert {
-    condition     = strcontains(local.aws_outputs_env, "export AWS_REGION='ap-southeast-1'") && strcontains(local.aws_outputs_env, "export CLUSTER_NAME='ecommerce-workload'") && strcontains(local.aws_outputs_env, "export RDS_PORT='5432'") && strcontains(local.aws_outputs_env, "export CLOUDFRONT_API_URL='https://d111111abcdef8.cloudfront.net'") && strcontains(local.aws_outputs_env, "export RDS_DB_NAME='postgres'") && strcontains(local.aws_outputs_env, "export RDS_MASTER_USERNAME='dbadmin'")
-    error_message = "aws-outputs.env must contain the expected static/contract values (single-quoted)."
+    condition     = !strcontains(local.aws_outputs_env, "CLOUDFRONT") && !strcontains(local.aws_outputs_env, "cloudfront")
+    error_message = "CloudFront variables must not appear in aws-outputs.env."
+  }
+
+  assert {
+    condition     = strcontains(local.aws_outputs_env, "export API_BASE_URL='https://api.203-0-113-50.sslip.io'") && strcontains(local.aws_outputs_env, "export API_HOSTNAME='api.203-0-113-50.sslip.io'")
+    error_message = "API_BASE_URL and API_HOSTNAME must be exported for the default sslip.io hostname."
+  }
+
+  assert {
+    condition     = strcontains(local.aws_outputs_env, "export AWS_REGION='ap-southeast-1'") && strcontains(local.aws_outputs_env, "export CLUSTER_NAME='ecommerce-workload'") && strcontains(local.aws_outputs_env, "export RDS_PORT='5432'") && strcontains(local.aws_outputs_env, "export RDS_DB_NAME='postgres'") && strcontains(local.aws_outputs_env, "export RDS_MASTER_USERNAME='dbadmin'")
+    error_message = "aws-outputs.env must contain the expected static contract values (single-quoted)."
   }
 
   assert {
@@ -207,8 +236,8 @@ run "defaults_contract" {
   }
 
   assert {
-    condition     = !strcontains(local.aws_outputs_env, "export RDS_ENDPOINT=''") && !strcontains(local.aws_outputs_env, "export RDS_MASTER_SECRET_ARN=''") && !strcontains(local.aws_outputs_env, "export MANAGER_PUBLIC_DNS=''")
-    error_message = "RDS endpoint/secret ARN and manager public DNS must not be empty in aws-outputs.env."
+    condition     = !strcontains(local.aws_outputs_env, "export RDS_ENDPOINT=''") && !strcontains(local.aws_outputs_env, "export RDS_MASTER_SECRET_ARN=''") && !strcontains(local.aws_outputs_env, "export MANAGER_PUBLIC_DNS=''") && !strcontains(local.aws_outputs_env, "export API_BASE_URL=''") && !strcontains(local.aws_outputs_env, "export API_HOSTNAME=''")
+    error_message = "RDS endpoint/secret ARN, manager public DNS, API base URL and API hostname must not be empty."
   }
 
   assert {
@@ -220,4 +249,109 @@ run "defaults_contract" {
     condition     = strcontains(local.aws_outputs_env, "export RDS_MASTER_SECRET_ARN='arn:aws:secretsmanager:ap-southeast-1:123456789012:secret:rds!db-")
     error_message = "RDS_MASTER_SECRET_ARN must be exported from the RDS-managed master secret."
   }
+}
+
+# ---------------------------------------------------------------------------
+# Custom domain: api_hostname + explicit acme_email, budget email empty
+# ---------------------------------------------------------------------------
+run "custom_api_hostname" {
+  command = apply
+
+  variables {
+    api_hostname       = "api.example.com"
+    acme_email         = "acme@example.com"
+    budget_alert_email = ""
+  }
+
+  assert {
+    condition     = output.api_hostname == "api.example.com"
+    error_message = "A custom api_hostname must be used verbatim."
+  }
+
+  assert {
+    condition     = output.api_base_url == "https://api.example.com"
+    error_message = "api_base_url must be https://<custom api_hostname>."
+  }
+
+  assert {
+    condition     = local.acme_email == "acme@example.com"
+    error_message = "Explicit acme_email must take precedence over budget_alert_email."
+  }
+
+  assert {
+    condition     = strcontains(local.aws_outputs_env, "export API_BASE_URL='https://api.example.com'") && strcontains(local.aws_outputs_env, "export API_HOSTNAME='api.example.com'")
+    error_message = "aws-outputs.env must export the custom API base URL/hostname."
+  }
+
+  assert {
+    condition     = local.budget_enabled == false
+    error_message = "Budget must be skipped when budget_alert_email is empty."
+  }
+}
+
+# ---------------------------------------------------------------------------
+# Values like the user's local terraform.tfvars: budget email set, limit "0",
+# no api_hostname, no acme_email. Must plan/apply cleanly:
+#   - default sslip.io API hostname
+#   - acme_email falls back to budget_alert_email
+#   - budget is skipped because limit is 0 (AWS Budgets needs a positive limit)
+# ---------------------------------------------------------------------------
+run "user_tfvars_like_budget_zero" {
+  command = apply
+
+  variables {
+    api_hostname         = ""
+    acme_email           = ""
+    budget_alert_email   = "developer.work.david@gmail.com"
+    budget_limit_usd     = "0"
+    enable_budget        = true
+    ssh_key_name         = "ecommerce-aws"
+    ssh_private_key_path = "~/.ssh/ecommerce-aws"
+  }
+
+  assert {
+    condition     = output.api_hostname == "api.203-0-113-50.sslip.io" && output.api_base_url == "https://api.203-0-113-50.sslip.io"
+    error_message = "Defaults must work with the user's tfvars shape (no api_hostname/acme_email)."
+  }
+
+  assert {
+    condition     = local.acme_email == "developer.work.david@gmail.com"
+    error_message = "acme_email must fall back to the user's budget_alert_email."
+  }
+
+  assert {
+    condition     = local.budget_enabled == false
+    error_message = "budget_limit_usd = 0 must skip budget creation instead of failing at AWS."
+  }
+
+  assert {
+    condition     = output.ssh_key_name == "ecommerce-aws" && output.manager_ssh_command == "ssh -i ~/.ssh/ecommerce-aws ubuntu@203.0.113.50"
+    error_message = "Custom key pair name/private key path must flow through to outputs."
+  }
+}
+
+# ---------------------------------------------------------------------------
+# Let's Encrypt requires a contact email: both acme_email and
+# budget_alert_email empty must fail the plan with a clear precondition error.
+# ---------------------------------------------------------------------------
+run "missing_acme_email_rejected" {
+  command = plan
+
+  variables {
+    acme_email         = ""
+    budget_alert_email = ""
+  }
+
+  expect_failures = [aws_instance.manager]
+}
+
+# Invalid custom hostname (scheme included) must be rejected by validation.
+run "invalid_api_hostname_rejected" {
+  command = plan
+
+  variables {
+    api_hostname = "https://api.example.com"
+  }
+
+  expect_failures = [var.api_hostname]
 }

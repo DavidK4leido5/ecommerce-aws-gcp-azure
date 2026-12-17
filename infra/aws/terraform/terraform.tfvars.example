@@ -2,9 +2,10 @@
 #   Copy-Item terraform.tfvars.example terraform.tfvars      (PowerShell)
 #   cp terraform.tfvars.example terraform.tfvars             (bash)
 #
-# Terraform uses the existing EC2 key pair created in the AWS console by default.
-# No aws_access_key_id / secret key ever goes in this file: configure credentials
-# once with "aws configure" (or SSO / environment variables) before terraform apply.
+# Terraform reuses the existing EC2 key pair by default (or imports one when
+# create_key_pair = true). No aws_access_key_id / secret key ever goes in this
+# file: configure credentials once with "aws configure" (or SSO / environment
+# variables) before terraform apply.
 
 aws_region   = "ap-southeast-1"
 cluster_name = "ecommerce-workload"
@@ -13,6 +14,7 @@ environment  = "demo"
 # TODO: your current public IP in CIDR form. Find it with:
 #   curl -s https://checkip.amazonaws.com
 # Example: "203.0.113.10/32" (0.0.0.0/0 is rejected).
+# Used for SSH (22) and optional direct workload API debugging (6443).
 admin_cidr = "203.0.113.10/32"
 
 # Existing EC2 key pair (created in the console). Reused by the manager and by
@@ -28,20 +30,41 @@ create_key_pair = false
 # use "./ec2-access-key-pair.pem" instead.
 ssh_private_key_path = "~/.ssh/ec2-access-key-pair.pem"
 
-# Optional AWS Budget: created only when budget_alert_email is non-empty (and
-# enable_budget = true). Alerts at 80% actual and 100% forecasted. Full-stack
-# demo spend is roughly USD 140-170/month on-demand; 100 gives an early warning.
+# ---------------------------------------------------------------------------
+# Self-hosted HTTPS API on the manager (HAProxy :443 + Let's Encrypt)
+# ---------------------------------------------------------------------------
+# Public API hostname. Leave empty (default) to use
+#   api.<EIP-with-dashes>.sslip.io   e.g. api.49-148-35-181.sslip.io
+# sslip.io wildcard DNS resolves that name to the manager Elastic IP, so no DNS
+# record or certificate purchase is needed. To use your own domain, set
+# api_hostname to a lowercase FQDN and create an A record -> MANAGER_PUBLIC_IP
+# BEFORE terraform apply (Let's Encrypt HTTP-01 validates over public port 80).
+# api_hostname = "api.example.com"
+#
+# Let's Encrypt contact email. Leave empty to fall back to budget_alert_email.
+# If both acme_email and budget_alert_email are empty, terraform plan/apply fails
+# with a clear error because Let's Encrypt requires a contact email.
+# acme_email = "you@example.com"
+
+# ---------------------------------------------------------------------------
+# Optional AWS Budget
+# ---------------------------------------------------------------------------
+# Created only when enable_budget = true, budget_alert_email is non-empty and
+# budget_limit_usd is greater than 0. Alerts fire at 80% actual and 100%
+# forecasted. Full-stack demo spend is roughly USD 150-165/month on-demand; 100
+# gives an early warning. Set budget_limit_usd = "0" to skip creating the budget
+# (budget_alert_email can stay set: it is also the ACME email fallback).
 enable_budget      = true
 budget_alert_email = ""
 budget_limit_usd   = "100"
 
-# Static storefront origin for gateway CORS (GITHUB_PAGES_ORIGIN output).
+# Static storefront origin for gateway CORS (GITHUB_PAGES_ORIGIN output). The
+# Pages site calls the API at API_BASE_URL (https://<api_hostname>).
 github_pages_origin = "https://davidk4leido5.github.io"
 
 # --- Optional overrides (defaults shown) -------------------------------------
 # Standard regional AZs are selected automatically (Local Zones are excluded).
 # availability_zones = ["ap-southeast-1a", "ap-southeast-1b"]
-# cloudfront_price_class = "PriceClass_All"   # or PriceClass_200 / PriceClass_100
 # manager_k3s_version    = "v1.36.8+k3s1"
 # manager_helm_version   = "v3.22.2"
 # manager_instance_type  = "t4g.medium"

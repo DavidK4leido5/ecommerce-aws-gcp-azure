@@ -6,8 +6,8 @@
 // deployment-specific config.js with the AWS API base URL (repo variable API_BASE_URL).
 //
 // Usage:
-//   node scripts/build-pages.mjs --out _site [--api-base-url https://xxxx.cloudfront.net]
-//   API_BASE_URL=https://xxxx.cloudfront.net node scripts/build-pages.mjs --out _site
+//   node scripts/build-pages.mjs --out _site [--api-base-url https://api.49-148-35-181.sslip.io]
+//   API_BASE_URL=https://api.49-148-35-181.sslip.io node scripts/build-pages.mjs --out _site
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,7 +65,7 @@ function main() {
 
   if (!apiBaseUrl) {
     console.warn('[pages] API_BASE_URL is empty: the deployed site will call /api/* on the Pages origin.');
-    console.warn('[pages] Set the API_BASE_URL repository variable to the CloudFront URL and re-run the workflow.');
+    console.warn('[pages] Set the API_BASE_URL repository variable to the self-hosted HTTPS API URL (terraform output api_base_url) and re-run the workflow.');
   }
   console.log(`[pages] built ${files.join(', ')} -> ${outDir}`);
   console.log(`[pages] apiBaseUrl=${apiBaseUrl || '(empty, same-origin)'}`);

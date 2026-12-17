@@ -6,15 +6,17 @@
 #   AWS_REGION, CLUSTER_NAME, VPC_ID, PUBLIC_SUBNET_IDS, PRIVATE_SUBNET_IDS,
 #   SSH_KEY_NAME, MANAGER_PUBLIC_IP, MANAGER_PUBLIC_DNS, MANAGER_SSH_COMMAND,
 #   WORKLOAD_SECURITY_GROUP_ID, RDS_ENDPOINT, RDS_PORT, RDS_MASTER_SECRET_ARN,
-#   CLOUDFRONT_API_URL, GITHUB_PAGES_ORIGIN, ADMIN_CIDR
+#   API_BASE_URL, API_HOSTNAME, GITHUB_PAGES_ORIGIN, ADMIN_CIDR
 # Extras: MANAGER_PRIVATE_IP, RDS_MASTER_USERNAME, RDS_DB_NAME,
 #   MANAGER_SECURITY_GROUP_ID, RDS_SECURITY_GROUP_ID, MANAGER_IAM_ROLE_ARN,
-#   MANAGER_INSTANCE_PROFILE_NAME, MANAGER_INSTANCE_ID, CLOUDFRONT_DISTRIBUTION_ID,
-#   AVAILABILITY_ZONES
+#   MANAGER_INSTANCE_PROFILE_NAME, MANAGER_INSTANCE_ID, AVAILABILITY_ZONES
+#
+# The API is self-hosted on the manager HAProxy (:443, Let's Encrypt certificate
+# for API_HOSTNAME); API_BASE_URL is https://<API_HOSTNAME> with no trailing
+# slash. There is no CloudFront.
 
 locals {
   manager_ssh_command = "ssh -i ${var.ssh_private_key_path} ubuntu@${aws_eip.manager.public_ip}"
-  cloudfront_api_url  = "https://${aws_cloudfront_distribution.api.domain_name}"
 
   # Ordered [name, value] list. PUBLIC_SUBNET_IDS / PRIVATE_SUBNET_IDS are
   # comma-separated in the env file; AVAILABILITY_ZONES is comma-separated too.
@@ -32,7 +34,8 @@ locals {
     ["RDS_ENDPOINT", local.rds_endpoint],
     ["RDS_PORT", tostring(local.rds_port)],
     ["RDS_MASTER_SECRET_ARN", local.rds_master_secret_arn],
-    ["CLOUDFRONT_API_URL", local.cloudfront_api_url],
+    ["API_BASE_URL", local.api_base_url],
+    ["API_HOSTNAME", local.api_hostname],
     ["GITHUB_PAGES_ORIGIN", var.github_pages_origin],
     ["ADMIN_CIDR", var.admin_cidr],
     # --- extras (not part of the original contract, safe to ignore) ---
@@ -44,7 +47,6 @@ locals {
     ["MANAGER_IAM_ROLE_ARN", aws_iam_role.manager.arn],
     ["MANAGER_INSTANCE_PROFILE_NAME", aws_iam_instance_profile.manager.name],
     ["MANAGER_INSTANCE_ID", aws_instance.manager.id],
-    ["CLOUDFRONT_DISTRIBUTION_ID", aws_cloudfront_distribution.api.id],
     ["AVAILABILITY_ZONES", join(",", local.availability_zones)],
   ]
 
@@ -55,6 +57,7 @@ locals {
       "#   set -a; . infra/aws/generated/aws-outputs.env; set +a",
       "# MANAGER_SSH_COMMAND is single-quoted; in bash run: eval \"$MANAGER_SSH_COMMAND\"",
       "# PUBLIC_SUBNET_IDS / PRIVATE_SUBNET_IDS / AVAILABILITY_ZONES are comma-separated.",
+      "# The API is self-hosted on the manager: API_BASE_URL=https://<API_HOSTNAME> (no CloudFront).",
       "",
     ],
     [
@@ -77,7 +80,7 @@ resource "local_file" "aws_outputs_env" {
 # ---------------------------------------------------------------------------
 
 output "aws_region" {
-  description = "AWS region of the regional resources."
+  description = "AWS region of all resources."
   value       = var.aws_region
 }
 
@@ -112,7 +115,7 @@ output "manager_public_ip" {
 }
 
 output "manager_public_dns" {
-  description = "Manager Elastic IP public DNS name (CloudFront origin domain; workload controlPlaneEndpoint host mapped to the private IP inside the VPC)."
+  description = "Manager Elastic IP public DNS name (workload controlPlaneEndpoint host mapped to the private IP inside the VPC; also the default sslip.io hostname derives from the EIP)."
   value       = aws_eip.manager.public_dns
 }
 
@@ -141,9 +144,14 @@ output "rds_master_secret_arn" {
   value       = local.rds_master_secret_arn
 }
 
-output "cloudfront_api_url" {
-  description = "HTTPS API base URL on the CloudFront default domain (use as apiBaseUrl for GitHub Pages)."
-  value       = local.cloudfront_api_url
+output "api_hostname" {
+  description = "API hostname served by HAProxy :443 with a Let's Encrypt certificate: api.<EIP-with-dashes>.sslip.io by default, or the custom api_hostname value."
+  value       = local.api_hostname
+}
+
+output "api_base_url" {
+  description = "HTTPS API base URL (https://<api_hostname>, no trailing slash). Use as the GitHub Pages API_BASE_URL repository variable."
+  value       = local.api_base_url
 }
 
 output "github_pages_origin" {
@@ -152,7 +160,7 @@ output "github_pages_origin" {
 }
 
 output "admin_cidr" {
-  description = "Administrator CIDR allowed for SSH/HTTP/API debugging."
+  description = "Administrator CIDR allowed for SSH/API debugging."
   value       = var.admin_cidr
 }
 
@@ -198,11 +206,6 @@ output "manager_instance_profile_name" {
 output "manager_instance_id" {
   description = "Manager EC2 instance ID."
   value       = aws_instance.manager.id
-}
-
-output "cloudfront_distribution_id" {
-  description = "CloudFront distribution ID for the API endpoint."
-  value       = aws_cloudfront_distribution.api.id
 }
 
 output "availability_zones" {

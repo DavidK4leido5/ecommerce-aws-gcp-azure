@@ -6,8 +6,11 @@
 #   - Deletes/recreates the three migration Jobs so they run against RDS every deploy.
 #   - Applies the AWS overlay (GHCR :latest images, imagePullPolicy Always, CORS_ORIGINS,
 #     RDS-backed Secrets created by init-rds.sh, no local Postgres).
-#   - Waits for migrations, Deployments, HPAs, Gateway/NGF data plane (NodePort 30080),
-#     and (best effort) the manager HAProxy / CloudFront health endpoint.
+#   - Waits for migrations, Deployments, HPAs, Gateway/NGF data plane (NodePort 30080).
+#   - Verifies the self-hosted HTTPS API directly on the manager: HAProxy :443
+#     terminates TLS with a Let's Encrypt certificate for API_HOSTNAME and
+#     proxies to workload nodes :30080. Checks both the manager-local TLS path
+#     (--resolve API_HOSTNAME:443:127.0.0.1) and the public https://API_HOSTNAME/healthz.
 #
 #   infra/aws/scripts/deploy-app.sh
 #
@@ -20,14 +23,18 @@ set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 load_outputs
-require_outputs AWS_REGION CLUSTER_NAME GITHUB_PAGES_ORIGIN
-require_cmd kubectl
+require_outputs AWS_REGION CLUSTER_NAME GITHUB_PAGES_ORIGIN API_BASE_URL API_HOSTNAME MANAGER_PUBLIC_IP
+require_cmd kubectl curl
 require_workload_kubeconfig
 
 OVERLAY_DIR="${REPO_ROOT}/infra/k8s/overlays/aws"
 DEFAULT_CORS_ORIGIN="https://davidk4leido5.github.io"
 GITHUB_PAGES_ORIGIN="${GITHUB_PAGES_ORIGIN%/}"
+API_BASE_URL="${API_BASE_URL%/}"
 [ -d "${OVERLAY_DIR}" ] || die "overlay not found: ${OVERLAY_DIR}"
+# Self-hosted HTTPS API contract (Terraform outputs api_base_url / api_hostname).
+[ "${API_BASE_URL}" = "https://${API_HOSTNAME}" ] || die "API_BASE_URL='${API_BASE_URL}' does not match API_HOSTNAME='${API_HOSTNAME}' (expected API_BASE_URL=https://<API_HOSTNAME>, no path/trailing slash). Check ${OUTPUTS_FILE}."
+API_HEALTH_URL="${API_BASE_URL}/healthz"
 
 # --- 1. Preconditions: namespace + RDS secrets ------------------------------------
 kube_workload get namespace ecommerce >/dev/null 2>&1 || die "namespace ecommerce missing on workload cluster. Run infra/aws/scripts/init-rds.sh first."
@@ -152,40 +159,54 @@ while :; do
 done
 kube_workload -n ecommerce get hpa || true
 
-# Best-effort in-cluster path: manager HAProxy :80 -> workload nodes :30080 -> NGF -> gateway.
-log "checking manager HAProxy http://127.0.0.1/healthz ..."
-proxy_ok=0
-proxy_deadline=$(( $(date +%s) + 90 ))
-until curl -fsS --max-time 5 http://127.0.0.1/healthz >/dev/null 2>&1; do
-  if [ "$(date +%s)" -ge "${proxy_deadline}" ]; then break; fi
+# --- 7. Self-hosted HTTPS API verification (HAProxy :443 + Let's Encrypt) -----------
+# Public path: browser -> https://API_HOSTNAME (DNS -> MANAGER_PUBLIC_IP) -> HAProxy :443
+# (Let's Encrypt cert for API_HOSTNAME) -> workload nodes :30080 -> NGF -> gateway.
+# :80 only serves ACME HTTP-01 challenges and redirects to HTTPS; do not health-check :80.
+
+# 7a. Manager-local TLS path (primary check): verify the trusted certificate, HAProxy :443,
+# NodePort and gateway without depending on public DNS/hairpin.
+log "checking manager-local TLS path: curl --resolve ${API_HOSTNAME}:443:127.0.0.1 ${API_HEALTH_URL}"
+local_ok=0
+local_deadline=$(( $(date +%s) + 120 ))
+while :; do
+  if curl -fsS --max-time 10 --resolve "${API_HOSTNAME}:443:127.0.0.1" "${API_HEALTH_URL}" >/dev/null 2>&1; then
+    local_ok=1
+    break
+  fi
+  if [ "$(date +%s)" -ge "${local_deadline}" ]; then break; fi
   sleep 3
 done
-if curl -fsS --max-time 5 http://127.0.0.1/healthz >/dev/null 2>&1; then
-  proxy_ok=1
-  log "manager HAProxy -> NodePort -> gateway healthz: OK"
+if [ "${local_ok}" -eq 1 ]; then
+  log "manager-local HTTPS path OK: ${API_HEALTH_URL} (HAProxy :443 -> NodePort -> gateway)"
 else
-  warn "manager HAProxy health check failed (http://127.0.0.1/healthz). Check 'sudo systemctl status haproxy haproxy-sync.timer' and 'curl -v http://<worker-ip>:30080/healthz'."
+  local_code="$(curl -sS --max-time 10 --resolve "${API_HOSTNAME}:443:127.0.0.1" -o /dev/null -w '%{http_code}' "${API_HEALTH_URL}" 2>/dev/null || true)"
+  warn "manager-local HTTPS health check failed: ${API_HEALTH_URL} via 127.0.0.1:443 (curl result '${local_code}'; 000 = TLS/DNS/connect failure). Check: sudo systemctl status haproxy haproxy-sync.timer; sudo certbot certificates; sudo tail -100 /var/log/letsencrypt/letsencrypt.log; curl -vk --resolve ${API_HOSTNAME}:443:127.0.0.1 ${API_HEALTH_URL}; curl -v http://<worker-ip>:30080/healthz; sudo systemctl start haproxy-sync.service."
 fi
 
-if [ -n "${CLOUDFRONT_API_URL:-}" ]; then
-  cf_url="${CLOUDFRONT_API_URL%/}/healthz"
-  log "checking CloudFront endpoint: ${cf_url}"
-  cf_ok=0
-  for _ in 1 2 3 4 5; do
-    if curl -fsS --max-time 15 "${cf_url}" >/dev/null 2>&1; then cf_ok=1; break; fi
-    sleep 6
-  done
-  if [ "${cf_ok}" -eq 1 ]; then
-    log "CloudFront -> manager -> gateway healthz: OK"
-  else
-    warn "CloudFront health check failed (${cf_url}). CloudFront deployment may still be propagating, or its origin/HAProxy path is not ready. Check AWS Console / terraform output CLOUDFRONT_API_URL."
-  fi
+# 7b. Public HTTPS path (soft check): the real browser path via public DNS. Retries cover
+# HAProxy sync/ingress warm-up; --resolve to MANAGER_PUBLIC_IP bypasses transient DNS.
+log "checking public HTTPS API: ${API_HEALTH_URL}"
+public_ok=0
+if curl -fsS --retry 10 --retry-delay 3 --retry-all-errors --connect-timeout 10 --max-time 15 "${API_HEALTH_URL}" >/dev/null 2>&1; then
+  public_ok=1
+  log "public HTTPS healthz OK (via public DNS): ${API_HEALTH_URL}"
+elif curl -fsS --retry 5 --retry-delay 3 --retry-all-errors --resolve "${API_HOSTNAME}:443:${MANAGER_PUBLIC_IP}" --connect-timeout 10 --max-time 15 "${API_HEALTH_URL}" >/dev/null 2>&1; then
+  public_ok=1
+  warn "public HTTPS healthz works only when resolving ${API_HOSTNAME} directly to ${MANAGER_PUBLIC_IP} (--resolve), not via public DNS. DNS may still be propagating or a custom A record is missing/incorrect; verify from your laptop: curl -fsS ${API_HEALTH_URL}"
+else
+  pub_code="$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "${API_HEALTH_URL}" 2>/dev/null || true)"
+  warn "public HTTPS health check failed: ${API_HEALTH_URL} (curl result '${pub_code}'). The manager-local TLS path may still be healthy; from a laptop verify: getent ahostsv4 ${API_HOSTNAME} (expect ${MANAGER_PUBLIC_IP}), curl -fsS ${API_HEALTH_URL}. Also check manager SG allows tcp/443 (and tcp/80 for ACME) from 0.0.0.0/0 and 'sudo certbot certificates' on the manager."
 fi
 
 log "deployment complete."
-log "  API (CloudFront) : ${CLOUDFRONT_API_URL:-<not set>}"
-log "  Storefront       : ${GITHUB_PAGES_ORIGIN}"
-log "  Direct debug     : http://${MANAGER_PUBLIC_DNS:-<manager dns>}/healthz (HAProxy :80; CloudFront in front for HTTPS)"
-if [ "${proxy_ok}" -eq 0 ]; then
-  warn "Review the HAProxy warning above before using CloudFront."
+log "  API (HTTPS)   : ${API_BASE_URL}  (API_HOSTNAME=${API_HOSTNAME}; HAProxy :443 TLS via Let's Encrypt)"
+log "  API health    : ${API_HEALTH_URL}"
+log "  Storefront    : ${GITHUB_PAGES_ORIGIN}"
+log "  HTTP redirect : http://${API_HOSTNAME}/... -> https://${API_HOSTNAME}/... (HAProxy :80 also serves ACME HTTP-01)"
+if [ "${local_ok}" -eq 0 ]; then
+  warn "Manager-local TLS health check failed; see the TLS/HAProxy hints above before using the API."
+fi
+if [ "${public_ok}" -eq 0 ]; then
+  warn "Public HTTPS health check failed; verify DNS and manager SG 443 from your laptop before using the storefront."
 fi

@@ -6,7 +6,7 @@
  *
  * Static GitHub Pages deployment: the Pages workflow overwrites this file
  * with the public HTTPS gateway/API origin, for example:
- *   window.__NORTHSTAR_CONFIG__ = { apiBaseUrl: 'https://d1234567890.cloudfront.net' };
+ *   window.__NORTHSTAR_CONFIG__ = { apiBaseUrl: 'https://api.49-148-35-181.sslip.io' };
  * app.js trims trailing slashes; an empty or missing value means same-origin.
  */
 window.__NORTHSTAR_CONFIG__ = { apiBaseUrl: '' };

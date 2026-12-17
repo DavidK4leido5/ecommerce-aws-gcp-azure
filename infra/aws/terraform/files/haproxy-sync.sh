@@ -7,9 +7,15 @@
 # the role: machines carrying the "cluster.x-k8s.io/control-plane" label are control
 # planes; every other machine is a workload worker.
 #   :6443 -> control-plane InternalIP:6443  (TCP/TLS passthrough, TLS-handshake health)
-#   :80   -> all machines InternalIP:30080  (HTTP, TCP connect health)
-# Zero backends is a valid state (bootstrap): HAProxy fails closed until machines
-# appear. If the K3s API is unreachable, the last good managed config is kept.
+#   :443  -> all machines InternalIP:30080  (HTTPS terminated at HAProxy with
+#            /etc/haproxy/certs/api.pem; HTTP backend, TCP connect health)
+#   :80   -> ACME HTTP-01 webroot + 301 redirect to HTTPS (static rules in the template)
+# Zero backends is a valid state (bootstrap): HAProxy still serves valid TLS on
+# :443 (self-signed until certbot issues, Let's Encrypt afterwards) and returns
+# 503 until machines appear. /etc/haproxy/certs/api.pem must exist before the
+# rendered config passes "haproxy -c"; the manager bootstrap creates a temporary
+# self-signed bundle first. If the K3s API is unreachable, the last good managed
+# config is kept.
 set -euo pipefail
 
 ENV_FILE="${ENV_FILE:-/etc/ecommerce/manager.env}"

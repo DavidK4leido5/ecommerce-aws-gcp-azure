@@ -2,10 +2,18 @@
 # Rendered from /etc/haproxy/haproxy.cfg.tmpl by /usr/local/sbin/haproxy-sync.sh.
 # Do not edit /etc/haproxy/haproxy.cfg directly: it is overwritten on every sync.
 #
-#   :6443 TCP passthrough -> CAPI control-plane machines :6443 (workload kube-apiserver;
-#         TLS is terminated by the workload cluster, not by HAProxy).
-#   :80   HTTP            -> all workload machines :30080 (NGINX Gateway Fabric NodePort;
-#         CloudFront terminates viewer HTTPS and connects to the manager EIP over HTTP/80).
+#   :443  HTTPS (TLS terminated here with the Let's Encrypt certificate for
+#         API_HOSTNAME, PEM bundle /etc/haproxy/certs/api.pem) -> all workload
+#         machines :30080 (NGINX Gateway Fabric NodePort).
+#   :80   ACME HTTP-01 challenge tokens (webroot /var/www/certbot, served by the
+#         local acme-webroot helper on 127.0.0.1:8080); every other request is
+#         redirected (301) to https://<host><request-uri>.
+#   :6443 TCP passthrough -> CAPI control-plane machines :6443 (workload
+#         kube-apiserver; TLS is terminated by the workload cluster).
+#
+# /etc/haproxy/certs/api.pem must exist before HAProxy starts. The manager
+# bootstrap installs a temporary self-signed bundle; certbot's deploy hook
+# replaces it with the Let's Encrypt fullchain + private key and reloads HAProxy.
 
 global
     log /dev/log local0
@@ -17,6 +25,7 @@ global
     group haproxy
     daemon
     maxconn 4096
+    ssl-default-bind-options ssl-min-ver TLSv1.2 no-tls-tickets
 
 defaults
     log global
@@ -30,6 +39,40 @@ defaults
     timeout server 60s
     timeout check 5s
 
+# --- HTTP :80: ACME HTTP-01 challenge + redirect to HTTPS ------------------------
+frontend workload-http
+    bind *:80
+    mode http
+    option httplog
+    timeout http-request 30s
+    timeout http-keep-alive 60s
+    # HTTP-01 tokens are fetched by Let's Encrypt from
+    # http://<API_HOSTNAME>/.well-known/acme-challenge/<token>. HAProxy evaluates
+    # http-request rules before use_backend, so the redirect is conditional on
+    # the ACME path and everything else goes to HTTPS.
+    acl acme_challenge path_beg /.well-known/acme-challenge/
+    http-request redirect scheme https code 301 unless acme_challenge
+    use_backend acme-backend if acme_challenge
+
+# Local ACME webroot helper (systemd acme-webroot.service runs
+# python3 http.server on 127.0.0.1:8080 serving /var/www/certbot).
+backend acme-backend
+    mode http
+    balance roundrobin
+    server acme-webroot 127.0.0.1:8080 check inter 5s fall 2 rise 2
+
+# --- HTTPS :443: TLS termination -> NGF NodePort ---------------------------------
+frontend workload-https
+    bind *:443 ssl crt /etc/haproxy/certs/api.pem alpn h2,http/1.1
+    mode http
+    option httplog
+    option forwardfor
+    timeout http-request 30s
+    timeout http-keep-alive 60s
+    http-request set-header X-Forwarded-Proto https
+    default_backend workload-http-backend
+
+# --- Workload API :6443: TCP passthrough for kube-apiserver ----------------------
 frontend workload-api
     bind *:6443
     mode tcp
@@ -44,15 +87,6 @@ backend workload-api-backend
     # kube-apiserver answers TLS. No client certificate is presented by the check.
     default-server inter 5s fastinter 2s downinter 5s fall 3 rise 2
 __API_SERVERS__
-
-frontend workload-http
-    bind *:80
-    mode http
-    option httplog
-    option forwardfor
-    timeout http-request 30s
-    timeout http-keep-alive 60s
-    default_backend workload-http-backend
 
 backend workload-http-backend
     mode http
