@@ -9,8 +9,8 @@
 # Pin/override knobs (environment):
 #   KUBERNETES_VERSION=v1.35.7          workload K8s version (CAPI v1.15 supports 1.32-1.37;
 #                                        CAPA v2.13.1 publishes Ubuntu 24.04 AMIs for 1.34-1.36)
-#   CONTROL_PLANE_MACHINE_TYPE=t4g.small   # default; Free Tier eligible
-#   WORKER_MACHINE_TYPE=t4g.small
+#   CONTROL_PLANE_MACHINE_TYPE=t3.small    # default; Free Tier eligible x86_64 (CAPA AMIs are x86_64 only)
+#   WORKER_MACHINE_TYPE=t3.small
 #   GATEWAY_MD_REPLICAS=1  INVENTORY_MD_REPLICAS=1  PAYMENTS_MD_REPLICAS=1
 #   OUTPUT_DIR=<repo>/infra/aws/generated/capi-rendered
 set -euo pipefail
@@ -37,8 +37,8 @@ require_cmd envsubst
 [ "${CLUSTER_NAME}" = "ecommerce-workload" ] || die "CLUSTER_NAME is '${CLUSTER_NAME}', but the CAPI manifests and HAProxy sync are pinned to 'ecommerce-workload'"
 
 KUBERNETES_VERSION="${KUBERNETES_VERSION:-v1.35.7}"
-CONTROL_PLANE_MACHINE_TYPE="${CONTROL_PLANE_MACHINE_TYPE:-t4g.small}"
-WORKER_MACHINE_TYPE="${WORKER_MACHINE_TYPE:-t4g.small}"
+CONTROL_PLANE_MACHINE_TYPE="${CONTROL_PLANE_MACHINE_TYPE:-t3.small}"
+WORKER_MACHINE_TYPE="${WORKER_MACHINE_TYPE:-t3.small}"
 GATEWAY_MD_REPLICAS="${GATEWAY_MD_REPLICAS:-1}"
 INVENTORY_MD_REPLICAS="${INVENTORY_MD_REPLICAS:-1}"
 PAYMENTS_MD_REPLICAS="${PAYMENTS_MD_REPLICAS:-1}"

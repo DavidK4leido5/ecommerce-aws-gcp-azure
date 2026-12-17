@@ -75,7 +75,9 @@ ${PUBLIC_SUBNETS_YAML}
       controlplane: ${WORKLOAD_SECURITY_GROUP_ID}
       node: ${WORKLOAD_SECURITY_GROUP_ID}
 ---
-# Single control plane (t4g.small, Free Tier eligible) managed by KCP.
+# Single control plane (t3.small x86_64, Free Tier eligible) managed by KCP.
+# CAPA's Ubuntu 24.04 AMIs (owner 819546954734) are x86_64 only, so workload nodes use
+# t3.small; the manager is arm64 t4g.small on a Canonical AMI (see Terraform).
 # apiServer.certSANs includes the EIP public DNS name and the EIP itself so TLS verifies
 # for both the DNS endpoint and direct-IP debugging. Kubelet uses the external AWS CCM
 # (cloud-provider=external), which is installed by the ClusterResourceSet below.
@@ -120,6 +122,8 @@ spec:
     # Keep the manager EIP DNS name pointed at the manager private IP (in-VPC path).
     preKubeadmCommands:
       - "grep -q '${MANAGER_PUBLIC_DNS}' /etc/hosts || echo '${MANAGER_PRIVATE_IP} ${MANAGER_PUBLIC_DNS}' >> /etc/hosts"
+      # 2 GB control-plane instance: add swap so kubeadm init and etcd stay comfortable.
+      - "if [ ! -f /swapfile ]; then fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none; chmod 600 /swapfile; mkswap /swapfile >/dev/null; fi; swapon /swapfile 2>/dev/null || true; grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab"
 ---
 apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
 kind: AWSMachineTemplate
@@ -216,6 +220,8 @@ spec:
     spec:
       preKubeadmCommands:
         - "grep -q '${MANAGER_PUBLIC_DNS}' /etc/hosts || echo '${MANAGER_PRIVATE_IP} ${MANAGER_PUBLIC_DNS}' >> /etc/hosts"
+        # 2 GB worker: add swap to reduce memory-pressure evictions when HPAs scale pods.
+        - "if [ ! -f /swapfile ]; then fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none; chmod 600 /swapfile; mkswap /swapfile >/dev/null; fi; swapon /swapfile 2>/dev/null || true; grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab"
       joinConfiguration:
         nodeRegistration:
           kubeletExtraArgs:
@@ -292,6 +298,8 @@ spec:
     spec:
       preKubeadmCommands:
         - "grep -q '${MANAGER_PUBLIC_DNS}' /etc/hosts || echo '${MANAGER_PRIVATE_IP} ${MANAGER_PUBLIC_DNS}' >> /etc/hosts"
+        # 2 GB worker: add swap to reduce memory-pressure evictions when HPAs scale pods.
+        - "if [ ! -f /swapfile ]; then fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none; chmod 600 /swapfile; mkswap /swapfile >/dev/null; fi; swapon /swapfile 2>/dev/null || true; grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab"
       joinConfiguration:
         nodeRegistration:
           kubeletExtraArgs:
@@ -368,6 +376,8 @@ spec:
     spec:
       preKubeadmCommands:
         - "grep -q '${MANAGER_PUBLIC_DNS}' /etc/hosts || echo '${MANAGER_PRIVATE_IP} ${MANAGER_PUBLIC_DNS}' >> /etc/hosts"
+        # 2 GB worker: add swap to reduce memory-pressure evictions when HPAs scale pods.
+        - "if [ ! -f /swapfile ]; then fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none; chmod 600 /swapfile; mkswap /swapfile >/dev/null; fi; swapon /swapfile 2>/dev/null || true; grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab"
       joinConfiguration:
         nodeRegistration:
           kubeletExtraArgs:

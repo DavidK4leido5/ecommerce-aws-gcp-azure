@@ -188,16 +188,19 @@ if aws ec2 describe-security-groups --group-ids "${WORKLOAD_SECURITY_GROUP_ID}" 
 
 # --- CAPA Ubuntu 24.04 AMI availability --------------------------------------------
 # CAPA v2.13.1 resolves images by name 'capa-ami-ubuntu-24.04-<vX.Y.Z>-*' in owner
-# 819546954734 (CNCF image-builder account). If no AMI exists for the pinned version,
-# CAPA machines will fail with "failed to find an AMI". Pick a version from the list.
+# 819546954734 (CNCF image-builder account). Those AMIs are x86_64 only and the workload
+# nodes default to t3.small (x86_64), so the lookup must find an x86_64 image. ARM64
+# instance types (t4g) would need a Canonical/arm64 AMI and a kubeadm bootstrap install
+# step, which this template does not use. If no AMI exists for the pinned version,
+# CAPA machines fail with "failed to find an ami". Pick a version from the list.
 if command -v aws >/dev/null 2>&1; then
   ami_names="$(aws ec2 describe-images --region "${AWS_REGION}" --owners 819546954734 \
-    --filters "Name=name,Values=capa-ami-ubuntu-24.04-${KUBERNETES_VERSION}-*" "Name=state,Values=available" \
+    --filters "Name=name,Values=capa-ami-ubuntu-24.04-${KUBERNETES_VERSION}-*" "Name=state,Values=available" "Name=architecture,Values=x86_64" \
     --query 'Images[].Name' --output text 2>/dev/null || true)"
   if [ -n "${ami_names}" ] && [ "${ami_names}" != "None" ]; then
-    ok "CAPA Ubuntu 24.04 AMI(s) for ${KUBERNETES_VERSION}: ${ami_names}"
+    ok "CAPA Ubuntu 24.04 x86_64 AMI(s) for ${KUBERNETES_VERSION}: ${ami_names} (workload nodes use x86_64 t3.small)"
   else
-    fail "no CAPA Ubuntu 24.04 AMI found in ${AWS_REGION} for ${KUBERNETES_VERSION}. Available recent versions:"
+    fail "no CAPA Ubuntu 24.04 x86_64 AMI found in ${AWS_REGION} for ${KUBERNETES_VERSION} (CAPA publishes x86_64 AMIs only; arm64 t4g nodes would need a custom/Canonical AMI + kubeadm install). Available recent versions:"
     aws ec2 describe-images --region "${AWS_REGION}" --owners 819546954734 \
       --filters "Name=name,Values=capa-ami-ubuntu-24.04-v*" "Name=state,Values=available" \
       --query 'Images[].Name' --output text 2>/dev/null | tr '\t' '\n' | sed -E 's/^capa-ami-ubuntu-24\.04-(v[0-9.]+)-.*/\1/' | sort -Vu | tail -n 8 >&2 || true
