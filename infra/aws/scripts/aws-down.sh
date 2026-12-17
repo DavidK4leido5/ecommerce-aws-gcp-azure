@@ -443,8 +443,11 @@ remaining_vpc_lines() {
 }
 
 remaining_cf_lines() {
-  aws cloudfront list-distributions \
-    --query "DistributionList.Items[?contains(Comment, '${CLUSTER_NAME}')].[Id,Status,Comment]" --output text 2>/dev/null | tr -d '\r' | sed '/^[[:space:]]*$/d'
+  local out
+  out="$(aws cloudfront list-distributions \
+    --query "DistributionList.Items[?contains(Comment || '', '${CLUSTER_NAME}')].[Id,Status,Comment]" --output text 2>/dev/null)" || return 1
+  # An empty list prints the literal 'None' with --output text; that is not a distribution.
+  printf '%s\n' "${out}" | tr -d '\r' | sed '/^[[:space:]]*$/d; /^None$/d'
 }
 
 add_residual() {

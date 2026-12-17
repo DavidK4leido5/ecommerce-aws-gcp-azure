@@ -486,7 +486,7 @@ Caveats:
 
 - Because the default API hostname derives from the Elastic IP, a full teardown/recreate can assign a different EIP and therefore a different `api.<eip>.sslip.io` hostname. `aws-up.sh` updates `API_BASE_URL` and reruns Pages automatically. Use a custom `api_hostname` if you need a stable URL.
 - `aws-down.sh` destroys RDS without a final snapshot, so application data resets on each up/down cycle.
-- The lifecycle scripts are statically checked and mock-tested but have not been exercised against a live AWS account end to end; if a real-world AWS detail differs (timing, tag filters, SSH path handling), the scripts stop with a diagnostic and the exact resume command.
+- `aws-down.sh` was run successfully against the live account on 2026-12-17: it deleted the CAPI cluster, CAPA CloudFormation stack, and Terraform baseline, verified no EC2/EBS/EIP/RDS/ELB/VPC/CloudFront/budget leftovers, and cleaned local generated files. `aws-up.sh` has not been exercised live end to end yet; if a real-world AWS detail differs (timing, tag filters, SSH path handling), the scripts stop with a diagnostic and the exact resume command.
 - A GitHub repository that is private needs the manager to have access to clone; either make the repository public, clone it once on the manager manually, or set `REPO_URL` to a clone URL the manager can read.
 
 ## 10. Teardown and cost control
@@ -565,6 +565,7 @@ Stopping EC2 instances is **not** a full pause: stopped instances still bill EBS
 | CORS error in browser | The CORS origin is scheme + host only, no path (`https://davidk4leido5.github.io`). Verify with the `OPTIONS` curl in section 8. |
 | `aws-down.sh` says instances are still terminating | CAPA can take a few minutes to delete nodes. Re-run `bash infra/aws/scripts/aws-down.sh --yes`; it skips already-deleted resources and continues from Terraform destroy. |
 | Terraform destroy fails on VPC dependencies | Delete the CAPI workload cluster first and wait for EC2/EBS/ENIs to disappear; RDS and security groups may still be deleting. Rerun `terraform destroy`. |
+| `aws-down.sh` finishes with `WARN: residual: CloudFront distribution (legacy): None` | False positive fixed in the current script: AWS CLI `--output text` prints the literal `None` for an empty CloudFront list and older script versions treated it as a distribution. Update to the latest `main`; verify the account is clean with the commands in section 10. The warning did not indicate a leftover AWS resource. |
 | Terraform state lost or resources orphaned | State is local (`terraform.tfstate`); do not delete it while resources exist. Orphaned manual resources can be imported or deleted with the CLI. |
 
 ## 12. Learning notes
@@ -587,4 +588,4 @@ Stopping EC2 instances is **not** a full pause: stopped instances still bill EBS
 - Cluster Autoscaler is optional and not live-tested. HPA (pods) works with metrics-server.
 - GHCR packages must be public or pulled with a token. CloudFront is not used. The AWS workload does not use EBS PVCs; RDS is external. If you add stateful workloads, install the AWS EBS CSI driver.
 - The local Terraform state contains resource metadata and the RDS secret ARN, not the RDS password. Protect it and consider an S3 backend for teams.
-- The lifecycle scripts (`aws-down.sh`/`aws-up.sh`) and all AWS assets are validated statically and with mocks, not yet exercised end to end against a live AWS account; iterate on any live-only detail.
+- `aws-down.sh` and all AWS assets were exercised end to end against a live AWS account on 2026-12-17 (teardown verified clean); `aws-up.sh` is validated statically and with mocks, not yet exercised live; iterate on any live-only detail.
