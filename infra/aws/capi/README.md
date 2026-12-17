@@ -36,11 +36,12 @@ Manager EC2 (K3s v1.36.8+k3s1, arm64, Elastic IP) ------------------------------
              |                                 ^
              | EC2 RunInstances / ELB-free    | kubectl + clusterctl (workload kubeconfig)
              v                                 |
-Workload cluster "ecommerce-workload" (K8s v1.35.7, kubeadm on CAPA Ubuntu 24.04 AMIs)
-  - 1 control plane  t4g.small  ("ecommerce-workload-control-plane")
-  - gateway-md   t4g.small  min 1 max 2
-  - inventory-md t4g.small  min 1 max 3
-  - payments-md  t4g.small  min 1 max 1
+Workload cluster "ecommerce-workload" (K8s v1.35.7, kubeadm on CAPA Ubuntu 24.04 x86_64 AMIs)
+  - 1 control plane  t3.small  ("ecommerce-workload-control-plane")
+  - gateway-md   t3.small  min 1 max 2
+  - inventory-md t3.small  min 1 max 3
+  - payments-md  t3.small  min 1 max 1
+  (t3.small is x86_64 and Free Tier eligible; CAPA publishes Ubuntu 24.04 AMIs for x86_64 only. No swap: kubelet uses failSwapOn=true.)
   - add-ons: Calico v3.33.1 CNI, AWS CCM v1.35.3 (CRS), Gateway API v1.7.0,
              NGF 2.9.2 (HTTP NodePort 30080, no TLS on the Gateway),
              metrics-server chart 3.14.0, optional Cluster Autoscaler v1.35.3
@@ -68,7 +69,7 @@ Encrypt certificate; HAProxy proxies plain HTTP to NGF on the workload nodes.
 | Cluster API Provider AWS (CAPA) | **v2.13.1** | Latest stable (2026-09-30); metadata declares the v1beta1 contract (built against CAPI v1.13.4); CAPI v1.15.0 clusterctl accepts v1beta1 providers and CAPI v1.15 still serves v1beta1 core/bootstrap/control-plane APIs. CAPA CRDs serve infrastructure.cluster.x-k8s.io/v1beta2. |
 | Manager K3s | **v1.36.8+k3s1** | Terraform/cloud-init pin. K8s v1.36 is inside CAPI v1.15.0's management range v1.34-v1.37 (do not let cloud-init drift to v1.38+). |
 | Workload Kubernetes | **v1.35.7** | Inside CAPI v1.15.0 workload range v1.32-v1.37, available on pkgs.k8s.io (`v1.35`), and in CAPA v2.13.1's AMI inventory (1.34.0-1.34.10, 1.35.0-1.35.7, 1.36.0-1.36.3). Override with `KUBERNETES_VERSION=...` for `render-cluster.sh`; `preflight.sh` checks AMI availability first. |
-| Node OS / AMI | CAPA prebuilt **Ubuntu 24.04** arm64 | CAPA default lookup: `capa-ami-ubuntu-24.04-v1.35.7-*`, owner `819546954734` (CNCF image-builder account). AMIs already include containerd/kubeadm/kubelet; no bootstrap package install is needed. |
+| Node OS / AMI | CAPA prebuilt **Ubuntu 24.04 x86_64** | CAPA default lookup: `capa-ami-ubuntu-24.04-v1.35.7-*`, owner `819546954734` (CNCF image-builder account). CAPA publishes these AMIs for **x86_64 only** (no arm64 images exist), so workload nodes use `t3.small`, which is Free Tier eligible. AMIs already include containerd/kubeadm/kubelet; no bootstrap package install is needed. The manager stays arm64 `t4g.small` on a Canonical AMI. |
 | CNI | **Calico v3.33.1** | Calico v3.33 is tested against K8s 1.35/1.36/1.37; default pod CIDR 192.168.0.0/16 matches `Cluster.spec.clusterNetwork`; no VPC CIDR overlap (VPC 10.30.0.0/16, services 10.96.0.0/12). |
 | AWS Cloud Controller Manager | **v1.35.3** | External CCM required for `cloud-provider: external` kubelets (see below); image tag matches workload K8s 1.35. Applied once by `ClusterResourceSet` `crs-ccm`. |
 | Gateway API CRDs | **v1.7.0** | Same version exercised locally by `infra/scripts/install-addons.ps1`; required by NGF 2.9.2. |
@@ -269,8 +270,10 @@ Optional step: `bash infra/aws/scripts/install-cluster-autoscaler.sh` (or pass
    `infra/aws/capi/templates/cluster.yaml.tpl` into
    `infra/aws/generated/capi-rendered/cluster.yaml` with envsubst (fails on unresolved
    placeholders or malformed outputs), then `kubectl apply -f`. Expect CAPA to create:
-   1 control-plane t4g.small + 3 worker t4g.small EC2 instances (public IPs, workload
-   SG, Ubuntu 24.04 CAPA AMIs); no load balancer, no CAPA-created security groups.
+   1 control-plane t3.small + 3 worker t3.small EC2 instances (x86_64, public IPs,
+   workload SG, Ubuntu 24.04 CAPA AMIs); no load balancer, no CAPA-created security
+   groups. No swap is configured: kubelet defaults to `failSwapOn=true`, so a swapfile
+   would stop kubelet from starting; the 2 GB instances run without swap.
    `apply-cluster.sh` waits for the `ecommerce-workload-kubeconfig` secret and
    `clusterctl get kubeconfig ecommerce-workload -n capi` to succeed, writes
    `infra/aws/generated/ecommerce-workload.kubeconfig` and checks `/readyz`.
@@ -461,10 +464,15 @@ run.
 2. **Private GHCR packages**: default runbook assumes the three packages are public.
    Until then, `deploy-app.sh` with `GHCR_TOKEN` works via `ghcr-pull` + default
    ServiceAccount patch; add-on installs do not touch app images.
-3. **CAPA AMI availability**: the lookup is per exact Kubernetes patch version and
-   region. `preflight.sh` confirms it and prints alternatives; `KUBERNETES_VERSION`
-   can be overridden without editing templates. If no AMI exists at all, build a custom
-   Ubuntu 24.04 AMI with image-builder or set `AWSMachineTemplate.spec.template.spec.ami.id`.
+3. **CAPA AMI availability and architecture**: the lookup is per exact Kubernetes patch
+   version, region and architecture. CAPA's Ubuntu 24.04 AMIs are x86_64 only, so the
+   workload nodes use `t3.small`; `preflight.sh` requires an x86_64 AMI and prints
+   alternatives; `KUBERNETES_VERSION` can be overridden without editing templates. If
+   you must use arm64 `t4g` nodes, build a custom Ubuntu 24.04 arm64 AMI (image-builder)
+   and add the kubeadm/containerd install to `preKubeadmCommands`, or set
+   `AWSMachineTemplate.spec.template.spec.ami.id` to a Canonical arm64 AMI with a
+   bootstrap install step. If no x86_64 AMI exists for a version, pick another version
+   or build a custom AMI.
 4. **Self-hosted TLS / public exposure**: HAProxy on the single manager terminates TLS
    directly on :443 and answers ACME on :80, so the manager SG must allow `tcp/80` and
    `tcp/443` from `0.0.0.0/0`. This replaces managed CDN TLS/WAF/caching; there is
@@ -478,7 +486,7 @@ run.
    hostname: re-run `terraform apply`, re-issue the cert (bootstrap runs automatically),
    update the GitHub `API_BASE_URL` variable and re-run Pages. The manager is the single
    TLS termination point and a single point of failure for the API.
-5. **Single control plane**: 1 x t4g.small means a control-plane replacement or AZ
+5. **Single control plane**: 1 x t3.small means a control-plane replacement or AZ
    event causes API downtime until KCP recreates it. Fine for a learning/demo cluster;
    raise `KubeadmControlPlane.spec.replicas` to 3 for production (needs 3 subnets/AZs or
    multi-AZ public subnets; HAProxy tolerates multiple backends).
@@ -487,7 +495,7 @@ run.
    to v1.16, move to a CAPA release implementing the v1beta2 contract and switch the
    Cluster/KCP/MachineDeployment/KubeadmConfigTemplate manifests to v1beta2.
 7. **Cluster Autoscaler** is optional and untested live. It scales MachineDeployments
-   only (HPA scales pods first); with 3 t4g.small nodes the default 100m CPU requests
+   only (HPA scales pods first); with 3 t3.small nodes the default 100m CPU requests
    often fit without new nodes, so scale-up may not trigger unless the cluster is busy.
    `--node-group-auto-discovery=clusterapi:namespace=capi,clusterName=ecommerce-workload`
    and the MD min/max annotations are already in the manifests.
