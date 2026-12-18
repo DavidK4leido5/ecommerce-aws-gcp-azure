@@ -737,8 +737,10 @@ function ServicePoolCard({
           <p className="ops-hpa-note" id={`ops-hpa-note-${service}`}>
             HPA avg CPU = mean of each pod&apos;s CPU usage divided by its CPU request
             {podCpuRequest === null ? '' : ` (${formatCpuMilli(podCpuRequest)} per pod)`}, target{' '}
-            {target === null ? '-' : `${Math.round(target)}%`}. Up to {PODS_PER_VPS} pods share a VPS: a 1 to 2 replica
-            increase fits on the existing VPS, a 3rd replica (Pending) triggers a new VPS, and max {hpa.maxReplicas}{' '}
+            {target === null ? '-' : `${Math.round(target)}%`}.{' '}
+            {hpa.minReplicas === 2 ? 'Two' : hpa.minReplicas === 1 ? 'One' : hpa.minReplicas} baseline{' '}
+            {hpa.minReplicas === 1 ? 'replica shares' : 'replicas share'} the existing VPS; a 3rd replica (Pending)
+            triggers a new VPS, and max {hpa.maxReplicas}{' '}
             replicas = {Math.ceil(hpa.maxReplicas / PODS_PER_VPS)} VPS.
           </p>
           <PodUsageRows pods={pods} />

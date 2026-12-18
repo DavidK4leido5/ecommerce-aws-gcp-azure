@@ -157,18 +157,22 @@ spec:
 #   payments-md  1-2  t3.micro  payments pods only   (nodeSelector ecommerce.microservice=payments)
 #   platform-md  1-1  t3.small  NGF + CoreDNS + metrics-server (nodeSelector ecommerce.microservice=platform)
 # KubeadmConfigTemplate joinConfiguration sets the node label via kubelet --node-labels;
-# the AWS overlay adds the matching nodeSelector to each Deployment/Job and sets each app
+# gateway/inventory/payments workers also start a non-blocking systemd-run transient unit
+# that pulls their service image in the background before join (--no-block), overlapping
+# kubeadm join; failures only fail that transient unit and never block bootstrap.
+# The AWS overlay adds the matching nodeSelector to each Deployment/Job and sets each app
 # pod's CPU request to 750m (limit 1500m). A 2 vCPU t3.micro (2000m allocatable) minus
 # Calico's 250m DaemonSet request leaves 1750m for app pods: 2 x 750m = 1500m fits, while
 # a 3rd 750m pod does not (2250m + 250m > 2000m). There is no required podAntiAffinity;
-# CPU requests alone enforce at most 2 app pods per VPS. HPA 1 -> 2 packs the 2nd replica
-# onto the first VPS with no new node; when HPA asks for more than 2 replicas (it may jump
-# 1 -> 3/4 under high load), the extra pod stays Pending on CPU requests -> Cluster
-# Autoscaler raises that service's pool 1 -> 2 -> CAPA launches another t3.micro -> the
-# 3rd and 4th pods schedule there (2 per VPS). Rolling updates use
+# CPU requests alone enforce at most 2 app pods per VPS. Baseline is HPA minReplicas 2 for
+# all three services: both replicas pack onto the first VPS with no new node (still one
+# t3.micro per service). When HPA asks for more than 2 replicas (it may jump 2 -> 3/4 under
+# high load), the extra pod stays Pending on CPU requests -> Cluster Autoscaler raises that
+# service's pool 1 -> 2 -> CAPA launches another t3.micro -> the 3rd and 4th pods schedule
+# there (2 per VPS). Rolling updates use
 # maxSurge 0 / maxUnavailable 1 so a single-node pool never creates a 3rd Pending pod
 # (maxSurge 1 would trigger Cluster Autoscaler during a normal rollout). Max cost ceiling
-# stays 2 VPS per service; baseline is 1 VPS per service.
+# stays 2 VPS per service; baseline is 1 VPS per service (2 app pods per service).
 # Cluster Autoscaler (installed by default on the manager) reads the min/max +
 # capacity/labels annotations below: capacity.cluster-autoscaler.kubernetes.io/labels lets
 # its CAPI provider match a Pending pod's nodeSelector to the right pool; cpu/memory
@@ -251,6 +255,12 @@ spec:
     spec:
       preKubeadmCommands:
         - "grep -q '${MANAGER_PUBLIC_DNS}' /etc/hosts || echo '${MANAGER_PRIVATE_IP} ${MANAGER_PUBLIC_DNS}' >> /etc/hosts"
+        # Pre-pull the gateway image in the background so it overlaps kubeadm join, node
+        # registration and scheduling. systemd-run --no-block returns immediately; the pull
+        # makes up to 5 attempts, 5s apart, in a transient unit; a failed pull only fails that
+        # unit. The trailing || true keeps a systemd-run dispatch failure from breaking
+        # cloud-init.
+        - "systemd-run --unit=prepull-gateway-image --collect --no-block /bin/sh -c 'for i in 1 2 3 4 5; do /usr/local/bin/ctr -n k8s.io images pull ghcr.io/davidk4leido5/ecommerce-gateway:latest && exit 0; sleep 5; done; exit 1' || true"
       joinConfiguration:
         nodeRegistration:
           kubeletExtraArgs:
@@ -331,6 +341,12 @@ spec:
     spec:
       preKubeadmCommands:
         - "grep -q '${MANAGER_PUBLIC_DNS}' /etc/hosts || echo '${MANAGER_PRIVATE_IP} ${MANAGER_PUBLIC_DNS}' >> /etc/hosts"
+        # Pre-pull the inventory image in the background so it overlaps kubeadm join, node
+        # registration and scheduling. systemd-run --no-block returns immediately; the pull
+        # makes up to 5 attempts, 5s apart, in a transient unit; a failed pull only fails that
+        # unit. The trailing || true keeps a systemd-run dispatch failure from breaking
+        # cloud-init.
+        - "systemd-run --unit=prepull-inventory-image --collect --no-block /bin/sh -c 'for i in 1 2 3 4 5; do /usr/local/bin/ctr -n k8s.io images pull ghcr.io/davidk4leido5/ecommerce-inventory:latest && exit 0; sleep 5; done; exit 1' || true"
       joinConfiguration:
         nodeRegistration:
           kubeletExtraArgs:
@@ -411,6 +427,12 @@ spec:
     spec:
       preKubeadmCommands:
         - "grep -q '${MANAGER_PUBLIC_DNS}' /etc/hosts || echo '${MANAGER_PRIVATE_IP} ${MANAGER_PUBLIC_DNS}' >> /etc/hosts"
+        # Pre-pull the payments image in the background so it overlaps kubeadm join, node
+        # registration and scheduling. systemd-run --no-block returns immediately; the pull
+        # makes up to 5 attempts, 5s apart, in a transient unit; a failed pull only fails that
+        # unit. The trailing || true keeps a systemd-run dispatch failure from breaking
+        # cloud-init.
+        - "systemd-run --unit=prepull-payments-image --collect --no-block /bin/sh -c 'for i in 1 2 3 4 5; do /usr/local/bin/ctr -n k8s.io images pull ghcr.io/davidk4leido5/ecommerce-payments:latest && exit 0; sleep 5; done; exit 1' || true"
       joinConfiguration:
         nodeRegistration:
           kubeletExtraArgs:

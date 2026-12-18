@@ -84,6 +84,7 @@ function fatal(message) {
 
 const REQUIRED_POOLS = ['control-plane', 'platform', 'gateway', 'inventory', 'payments'];
 const APP_SERVICES = ['gateway', 'inventory', 'payments'];
+const HPA_NAMES = ['gateway-hpa', 'inventory-hpa', 'payments-hpa'];
 const SERIES_KEYS = [
   'gatewayRps',
   'gatewayErrorPct',
@@ -106,6 +107,13 @@ function summarizeReplicas(hpas) {
     .join(', ');
 }
 
+// Pending pods with no node are only legitimate above the 2-replica baseline, when
+// Cluster Autoscaler is adding a second VPS for the 3rd/4th replica. At baseline desired 2
+// (or current 2) every pod must be Running and Ready.
+function isScaleOut(hpa) {
+  return Boolean(hpa) && (hpa.desiredReplicas > 2 || hpa.currentReplicas > 2);
+}
+
 async function probeBackend(apiUrl, authHeaders) {
   const health = await request(apiUrl + '/healthz', { timeoutMs: 12000 });
   if (health.status !== 200) return { ok: false, reason: '/healthz ' + httpSummary(health) };
@@ -123,10 +131,23 @@ async function probeBackend(apiUrl, authHeaders) {
   const nodeNames = new Set(overview.nodes.map((n) => n.name));
   const missingPools = REQUIRED_POOLS.filter((pool) => !overview.nodes.some((n) => n.pool === pool && n.ready));
   if (missingPools.length) return { ok: false, reason: 'waiting for Ready nodes in pools: ' + missingPools.join(', ') };
-  const missingPods = APP_SERVICES.filter((service) => !overview.pods.some((p) => p.service === service && p.phase === 'Running' && p.ready && nodeNames.has(p.node)));
-  if (missingPods.length) return { ok: false, reason: 'waiting for Running app pods: ' + missingPods.join(', ') };
-  const missingHpas = ['gateway-hpa', 'inventory-hpa', 'payments-hpa'].filter((name) => !(overview.hpas || []).some((h) => h.name === name));
+  const hpas = Array.isArray(overview.hpas) ? overview.hpas : [];
+  const hpasByName = new Map(hpas.map((h) => [h.name, h]));
+  const missingHpas = HPA_NAMES.filter((name) => !hpasByName.has(name));
   if (missingHpas.length) return { ok: false, reason: 'waiting for HPAs: ' + missingHpas.join(', ') };
+  const baselineHpas = HPA_NAMES.filter((name) => {
+    const hpa = hpasByName.get(name);
+    return hpa.minReplicas !== 2 || !Number.isFinite(hpa.currentReplicas) || hpa.currentReplicas < 2 || !Number.isFinite(hpa.desiredReplicas) || hpa.desiredReplicas < 2;
+  });
+  if (baselineHpas.length) return { ok: false, reason: 'waiting for the 2-replica HPA baseline: ' + baselineHpas.join(', ') };
+  const readyPods = overview.pods.filter((p) => APP_SERVICES.includes(p.service) && p.phase === 'Running' && p.ready === true && nodeNames.has(p.node));
+  const missingPods = APP_SERVICES.filter((service) => {
+    const hpa = hpasByName.get(service + '-hpa');
+    // Baseline needs both replicas Running and Ready. During a real scale-out, one Ready
+    // running pod per service is enough (the 3rd/4th pod may be Pending on the new VPS).
+    return readyPods.filter((p) => p.service === service).length < (isScaleOut(hpa) ? 1 : 2);
+  });
+  if (missingPods.length) return { ok: false, reason: 'waiting for Running app pods (2-replica baseline): ' + missingPods.join(', ') };
   return { ok: true, health, overviewRes, overview };
 }
 
@@ -349,9 +370,10 @@ async function run() {
     for (const service of APP_SERVICES) {
       const list = appPods.filter((p) => p.service === service);
       const hpa = hpaByService.get(service);
-      // A Pending pod with no node is legitimate while the HPA is asking for more than
-      // 2 replicas: two pods fill the first VPS and Cluster Autoscaler is adding a second.
-      const scaleOutInProgress = Boolean(hpa) && (hpa.desiredReplicas > 2 || hpa.currentReplicas > 2);
+      // A Pending pod with no node is legitimate only while the HPA is above the
+      // 2-replica baseline: two pods fill the first VPS and Cluster Autoscaler is adding
+      // a second. At baseline desired 2 (or current 2) a Pending pod is not a scale-out.
+      const scaleOutInProgress = isScaleOut(hpa);
       const pendingScaleOut = (p) => scaleOutInProgress && p.phase === 'Pending' && !p.node;
       const running = list.some((p) => p.phase === 'Running' && p.ready === true) &&
         list.every((p) => (p.phase === 'Running' && p.ready === true) || pendingScaleOut(p));
@@ -379,19 +401,20 @@ async function run() {
     check('overview: NGF ingress pod is Running/Ready on the platform pool', ingressReady.length >= 1 && ingressPlatform, 'ingress pods=' + ingressPods.length + ', ready=' + ingressReady.length);
 
     const hpaIssues = [];
-    for (const name of ['gateway-hpa', 'inventory-hpa', 'payments-hpa']) {
+    for (const name of HPA_NAMES) {
       const hpa = hpas.find((h) => h.name === name);
       if (!hpa) {
         hpaIssues.push(name + ' missing');
         continue;
       }
+      if (hpa.minReplicas !== 2) hpaIssues.push(name + ' min=' + hpa.minReplicas + ' (expected 2)');
       if (hpa.maxReplicas !== 4) hpaIssues.push(name + ' max=' + hpa.maxReplicas + ' (expected 4)');
       if (hpa.targetCpuUtilization !== 60) hpaIssues.push(name + ' target=' + hpa.targetCpuUtilization + ' (expected 60)');
-      if (!Number.isFinite(hpa.currentReplicas) || !Number.isFinite(hpa.desiredReplicas) || hpa.currentReplicas < 1) {
-        hpaIssues.push(name + ' replicas=' + hpa.currentReplicas + '/' + hpa.desiredReplicas);
+      if (!Number.isFinite(hpa.currentReplicas) || !Number.isFinite(hpa.desiredReplicas) || hpa.currentReplicas < 2 || hpa.desiredReplicas < 2) {
+        hpaIssues.push(name + ' replicas=' + hpa.currentReplicas + '/' + hpa.desiredReplicas + ' (expected at least 2/2)');
       }
     }
-    check('overview: all three HPAs exist with min 1, max 4 and 60% CPU target', hpas.length === 3 && hpaIssues.length === 0, hpaIssues.length ? hpaIssues.join('; ') : summarizeReplicas(hpas));
+    check('overview: all three HPAs exist with min 2, max 4 and 60% CPU target', hpas.length === 3 && hpaIssues.length === 0, hpaIssues.length ? hpaIssues.join('; ') : summarizeReplicas(hpas));
 
     const depIssues = APP_SERVICES.filter((service) => {
       const dep = deployments.find((d) => d.service === service || d.name === service);

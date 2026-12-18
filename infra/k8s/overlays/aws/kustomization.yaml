@@ -122,12 +122,13 @@ patches:
   #     minus Calico's 250m DaemonSet request leaves 1750m for app pods: 2 x 750m = 1500m
   #     fits, while a 3rd 750m pod does not (2250m + 250m > 2000m). There is no required
   #     podAntiAffinity; CPU requests alone enforce at most 2 app pods per VPS.
-  # HPA 1 -> 2 packs the 2nd replica onto the first VPS with no new node. When HPA asks for
-  # more than 2 replicas (it may jump 1 -> 3/4 under high load), the extra pod(s) stay Pending
-  # (insufficient CPU requests) -> Cluster Autoscaler matches the pod's nodeSelector via the
-  # MachineDeployment capacity/labels annotations and raises that pool's replica count
-  # 1 -> 2 -> CAPA launches one more t3.micro, labelled with that service's pool, and the
-  # 3rd and 4th pods schedule there (2 per VPS) while the first VPS keeps its 2 pods.
+  # Baseline is HPA minReplicas 2 for all three services: both replicas pack onto the first
+  # VPS and there is no extra VPS cost (still one t3.micro per service). When HPA asks for
+  # more than 2 replicas (it may jump 2 -> 3/4 under high load), the extra pod(s) stay
+  # Pending (insufficient CPU requests) -> Cluster Autoscaler matches the pod's nodeSelector
+  # via the MachineDeployment capacity/labels annotations and raises that pool's replica
+  # count 1 -> 2 -> CAPA launches one more t3.micro, labelled with that service's pool, and
+  # the 3rd and 4th pods schedule there (2 per VPS) while the first VPS keeps its 2 pods.
   # Rolling updates use maxSurge 0 / maxUnavailable 1: with 2 pods on a single-node pool,
   # maxSurge 1 would create a 3rd Pending pod and trigger Cluster Autoscaler during a normal
   # rollout, so keep maxSurge 0.
@@ -248,11 +249,11 @@ patches:
   # t3.micro; gateway and inventory HPA targets stay at 60% of request (450m) from base,
   # payments-hpa.yaml matches.
   # With two app pods per VPS:
-  #   - a service at baseline has 1 pod on 1 micro VPS; HPA sees CPU above the 60% target
-  #     (450m) and asks for more replicas;
-  #   - the 2nd pod packs onto the same VPS (2 x 750m = 1500m <= 1750m usable), no new node;
-  #   - if CPU stays high and HPA asks for more than 2 replicas (3rd/4th; it may jump there
-  #     directly), the extra pod stays Pending (2250m > 1750m for the 3rd) -> Cluster
+  #   - each service at baseline has 2 pods packed onto its first micro VPS (2 x 750m =
+  #     1500m <= 1750m usable), no new node and still one VPS per service; HPA sees CPU
+  #     above the 60% target (450m) and asks for more replicas;
+  #   - when HPA asks for more than 2 replicas (3rd/4th; it may jump there directly), the
+  #     extra pod stays Pending (2250m > 1750m for the 3rd) -> Cluster
   #     Autoscaler grows that service's pool 1 -> 2 (max-size 2), CAPA adds a t3.micro;
   #   - the 3rd and 4th replicas schedule on the new VPS (2 per VPS), so each service is
   #     capped at 4 replicas / 2 micro VPS for now (cost ceiling; see docs).
@@ -265,6 +266,9 @@ patches:
       name: gateway-hpa
     patch: |-
       - op: replace
+        path: /spec/minReplicas
+        value: 2
+      - op: replace
         path: /spec/maxReplicas
         value: 4
   - target:
@@ -274,6 +278,9 @@ patches:
       namespace: ecommerce
       name: inventory-hpa
     patch: |-
+      - op: replace
+        path: /spec/minReplicas
+        value: 2
       - op: replace
         path: /spec/maxReplicas
         value: 4

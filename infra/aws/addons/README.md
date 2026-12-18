@@ -133,32 +133,40 @@ The API is **self-hosted HTTPS directly on the manager** (no CDN):
   updates use `maxSurge: 0, maxUnavailable: 1`: with two pods on a single-node pool,
   maxSurge 1 would create a 3rd Pending pod and trigger CA during a normal rollout.
 * **HPAs:** the overlay raises gateway/inventory/payments CPU requests to `750m` and
-  limits to `1500m` (up to two app pods per 2 vCPU `t3.micro` VPS); gateway and inventory
-  HPA `maxReplicas` become `4` at 60% CPU, and `payments-hpa.yaml` adds the payments HPA
-  (min 1, max 4, 60% CPU). Payments is no longer fixed at 1 on AWS. At 60% of the 750m
-  request (450m average CPU), HPA asks for a 2nd replica and it packs onto the first VPS
-  (2 x 750m = 1500m of 1750m usable), so no node is added. If per-pod CPU stays above
-  450m, HPA asks for a 3rd replica; it stays Pending on CPU requests (3 x 750m = 2250m >
-  1750m), CA matches its nodeSelector to the right pool using the annotations above and
-  raises gateway-md, inventory-md or payments-md 1 -> 2; CAPA launches a second `t3.micro`
-  for that service only, where the 3rd and 4th pods schedule (2 per VPS). Baseline:
-  3 service micro VPS + 1 platform `t3.small`; max: 6 service micro VPS + platform
+  limits to `1500m` (up to two app pods per 2 vCPU `t3.micro` VPS); all three HPAs
+  (`gateway-hpa`, `inventory-hpa`, `payments-hpa`) use `minReplicas: 2`, `maxReplicas: 4`
+  and a 60% CPU target. Payments is no longer fixed at 1 on AWS. Baseline is 2 pods per
+  service packed onto the first VPS (2 x 750m = 1500m of 1750m usable), so baseline adds
+  no node and no EC2 cost. If per-pod CPU stays above 450m, HPA asks for a 3rd replica
+  (it can jump from 2 to 4); it stays Pending on CPU requests (3 x 750m = 2250m > 1750m),
+  CA matches its nodeSelector to the right pool using the annotations above and raises
+  gateway-md, inventory-md or payments-md 1 -> 2; CAPA launches a second `t3.micro` for
+  that service only, where the 3rd and 4th pods schedule (2 per VPS). Baseline node
+  count: 3 service micro VPS + 1 platform `t3.small`; max: 6 service micro VPS + platform
   (4 -> 7 workers). Per-service max 2 VPS (4 replicas, 2 per VPS) is a cost ceiling:
   raise both the HPA maxReplicas and the matching MachineDeployment max-size together.
-  After load stops, HPAs return to 1 and CA drains/removes the now-empty node after
-  ~2 minutes. Locally the base manifest stays at 100m requests, HPA max 2/3, payments
-  fixed at 1, with no nodeSelectors or anti-affinity.
+  After load stops, HPAs return to 2 and CA drains/removes the now-empty node after
+  ~2 minutes. Locally the base manifest stays at 100m requests, gateway/inventory min 1
+  / max 2 and 3, payments fixed at 1, with no nodeSelectors or anti-affinity.
+  Worker KubeadmConfigTemplates for gateway/inventory/payments pre-pull their service
+  image at bootstrap (non-blocking `systemd-run` + `ctr -n k8s.io images pull`, retries,
+  new workers only); this is part of `infra/aws/capi/templates/cluster.yaml.tpl`, not an
+  add-on, and is not yet live-tested.
 * Opt out: re-run `install-addons.sh --without-cluster-autoscaler` (or omit/delete the
   Deployment); the MachineDeployment annotations are harmless without CA. Remove the
   Deployment manually if an older run installed it: `kubectl -n cluster-autoscaler delete deployment cluster-autoscaler`.
-* The earlier one-pod-per-VPS layout was exercised live on 2026-12-17, and the current
+* The earlier one-pod-per-VPS layout was exercised live on 2026-12-17, and the
   two-pods-per-VPS layout and its 3rd-replica node scale-out were exercised live later
   the same day (gateway and inventory: 2->4 Pending, CA `TriggeredScaleUp` on the Pending
   pods, two new `t3.micro` VPS, 4/4 ready pods per service, then scale-in to 5 nodes).
+  Subsequent runs verified the `DB_POOL_MAX` connection cap (20:23: max 40 connections,
+  RDS CPU 37.6%, 5 failed requests, gateway 5xx 0, inventory gRPC errors 0) and the
+  cached catalog (08:43: 160 VUs, 442,898 requests, 1,005.8 req/s avg, steady p95 below
+  50 ms); a 22:07 cached 240 VU run reached 1,246.2 req/s avg and 1,811.9 req/s 1m max.
   The payments HPA is still not exercised by products-only load (no checkout traffic),
-  and the `DB_POOL_MAX` connection-cap retest is outstanding; see
-  `docs/aws-test-plan.md`. `install-addons.sh --without-cluster-autoscaler` reverts to
-  HPA-only pod scaling.
+  and the HPA `minReplicas: 2` baseline, worker image pre-pull, 320 VUs and `aws-up.sh`
+  end to end remain unverified live. See `docs/aws-test-plan.md`.
+  `install-addons.sh --without-cluster-autoscaler` reverts to HPA-only pod scaling.
 
 ## Version sources
 

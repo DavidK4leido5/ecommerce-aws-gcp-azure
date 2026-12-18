@@ -1,8 +1,9 @@
 # AWS-only HPA for payments. The local base keeps payments fixed at 1 replica.
-# Together with the 750m CPU requests in ../kustomization.yaml and payments-md 1-2, a 2nd
-# payments replica packs onto the first payments t3.micro VPS; a 3rd replica stays Pending
-# on CPU requests (3 x 750m does not fit) so Cluster Autoscaler adds a second payments VPS,
-# where the 3rd and 4th pods can run (2 per VPS).
+# Baseline is minReplicas 2: both payments pods pack onto the first payments t3.micro VPS
+# (same one VPS per service, no extra baseline cost). Together with the 750m CPU requests
+# in kustomization.yaml and payments-md 1-2, a 3rd payments replica stays Pending on CPU
+# requests (3 x 750m does not fit) so Cluster Autoscaler adds a second payments VPS, where
+# the 3rd and 4th pods can run (2 per VPS). Max 4.
 # Same 60% CPU-of-request target (450m per pod) and fast demo behavior as gateway-hpa /
 # inventory-hpa in infra/k8s/base/hpa.yaml; requests/limits (750m / 1500m) are raised by
 # the overlay.
@@ -19,7 +20,7 @@ spec:
     apiVersion: apps/v1
     kind: Deployment
     name: payments
-  minReplicas: 1
+  minReplicas: 2
   maxReplicas: 4
   metrics:
     - type: Resource

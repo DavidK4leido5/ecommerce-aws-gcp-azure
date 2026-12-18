@@ -100,7 +100,7 @@
   <!-- Workload cluster -->
   <div class="band" style="left:450px;top:470px;width:650px;height:605px;background:#f0fdfa;border:1.5px solid #0d9488;border-radius:14px"></div>
   <div class="gh" style="left:466px;top:480px;color:#115e59">Workload cluster 'ecommerce-workload' · kubeadm K8s v1.35.7</div>
-  <div class="small" style="position:absolute;left:466px;top:497px;width:610px;z-index:3;color:#0f766e">CAPI/CAPA managed · 1 control plane t3.small + 4-6 micro VPS (t3.micro, 2 vCPU / 1 GiB) · kubeconfig in <span class="mono">infra/aws/generated/</span></div>
+  <div class="small" style="position:absolute;left:466px;top:497px;width:610px;z-index:3;color:#0f766e">CAPI/CAPA managed · 1 control plane t3.small + 3-6 service micro VPS (t3.micro, 2 vCPU / 1 GiB) + 1 platform t3.small · kubeconfig in <span class="mono">infra/aws/generated/</span></div>
 
   <div class="box" style="left:468px;top:528px;width:614px;height:88px;background:#ccfbf1;border-color:#14b8a6">
     <div class="h" style="color:#115e59">Control plane EC2 · t3.small · kubeadm static pods</div>
@@ -117,10 +117,10 @@
   <div class="mini" style="left:800px;top:645px;width:282px;height:135px;background:#ffffff;border-color:#10b981">
     <div class="mh" style="color:#047857">gateway micro VPS · t3.micro (up to 2 pods)</div>
     <div class="msub">node label <b>ecommerce.microservice=gateway</b></div>
-    <div class="ml">• gateway pods · <b>HPA 1-4</b> on AWS (local 1-2)<br>• Service <span class="mono">gateway</span> :80 · container :3000 · writes <span class="mono">gateway_db</span><br>• <span class="mono">nodeSelector</span> only; 750m CPU request → 2 gateway pods per VPS<br>• 2nd replica packs on VPS 1; 3rd Pending → CA adds VPS 2</div>
+    <div class="ml">• gateway pods · <b>HPA 2-4</b> on AWS (local 1-2)<br>• Service <span class="mono">gateway</span> :80 · container :3000 · writes <span class="mono">gateway_db</span><br>• <span class="mono">nodeSelector</span> only; 750m CPU request → up to 2 gateway pods per VPS<br>• baseline 2 pods on VPS 1; 3rd Pending → CA adds VPS 2</div>
   </div>
   <!-- placement note -->
-  <div class="mini" style="left:468px;top:800px;width:287px;height:250px;background:#ffffff;border-color:#5eead4">
+  <div class="mini" style="left:468px;top:800px;width:287px;height:280px;background:#ffffff;border-color:#5eead4">
     <div class="mh">Placement: pods → micro VPS + ops API</div>
     <div class="ml" style="font-size:9.2px">
       • each worker registers node label <b>ecommerce.microservice=&lt;pool&gt;</b> at kubeadm join (KubeadmConfigTemplate kubelet <span class="mono">--node-labels</span>)<br>
@@ -128,6 +128,7 @@
       • platform add-ons select <span class="mono">ecommerce.microservice=platform</span> (Helm values); CoreDNS is pinned there by install-addons.sh<br>
       • Calico + kube-proxy DaemonSets run on every node; AWS CCM runs on the control plane<br>
       • images pulled from public GHCR <span class="mono">:latest</span><br>
+      • gateway/inventory/payments workers pre-pull their service image at bootstrap (non-blocking <span class="mono">systemd-run</span> + <span class="mono">ctr images pull</span>, overlaps kubeadm join; failures harmless; new nodes only)<br>
       • gateway ops API <span class="mono">/api/ops/{overview,metrics,logs}</span> reads K8s API, metrics-server, Prometheus + pod logs (Basic Auth via HAProxy)
     </div>
   </div>
@@ -135,13 +136,13 @@
   <div class="mini" style="left:800px;top:800px;width:282px;height:100px;background:#ffffff;border-color:#10b981">
     <div class="mh" style="color:#047857">inventory micro VPS · t3.micro (up to 2 pods)</div>
     <div class="msub">node label <b>ecommerce.microservice=inventory</b></div>
-    <div class="ml">• inventory pods · <b>HPA 1-4</b> (local 1-3) · gRPC :50051<br>• Service <span class="mono">inventory</span> :50051 · <span class="mono">inventory_db</span> on RDS<br>• <span class="mono">nodeSelector</span> only; 750m CPU request → 2 inventory pods per VPS; 3rd Pending → CA adds VPS 2</div>
+    <div class="ml">• inventory pods · <b>HPA 2-4</b> (local 1-3) · gRPC :50051<br>• Service <span class="mono">inventory</span> :50051 · <span class="mono">inventory_db</span> on RDS<br>• <span class="mono">nodeSelector</span> only; baseline 2 inventory pods on VPS 1; 3rd Pending → CA adds VPS 2</div>
   </div>
   <!-- payments micro VPS -->
   <div class="mini" style="left:800px;top:922px;width:282px;height:100px;background:#ffffff;border-color:#10b981">
     <div class="mh" style="color:#047857">payments micro VPS · t3.micro (up to 2 pods)</div>
     <div class="msub">node label <b>ecommerce.microservice=payments</b></div>
-    <div class="ml">• payments pods · <b>HPA 1-4</b> (new on AWS) · gRPC :50051<br>• Service <span class="mono">payments</span> :50051 · <span class="mono">payments_db</span> on RDS<br>• <span class="mono">nodeSelector</span> only; 750m CPU request → 2 payments pods per VPS; 3rd Pending → CA adds VPS 2</div>
+    <div class="ml">• payments pods · <b>HPA 2-4</b> (new on AWS) · gRPC :50051<br>• Service <span class="mono">payments</span> :50051 · <span class="mono">payments_db</span> on RDS<br>• <span class="mono">nodeSelector</span> only; baseline 2 payments pods on VPS 1; 3rd Pending → CA adds VPS 2</div>
   </div>
 
   <!-- RDS -->
@@ -173,12 +174,12 @@
     <div class="fl">k6 load or real users hit the API. HPA sees average CPU above 60% of the pod's CPU request. On AWS, every gateway/inventory/payments pod requests <b>750m CPU / 128Mi</b> (limit 1500m / 512Mi); 60% = 450m.</div>
   </div>
   <div class="flow" style="left:586px;top:1254px;width:460px;height:86px">
-    <div class="fh"><span class="stepnum" style="background:#0f766e">2</span>HPA asks for a 2nd pod (packs on VPS 1)</div>
-    <div class="fl">gateway-hpa, inventory-hpa and payments-hpa each add replica 1 → 2 (local base: payments fixed at 1, max 2/3). The 2nd pod packs onto the first VPS (2 x 750m = 1500m of 1750m); no new node. Pods are pinned by <span class="mono">nodeSelector</span> to their own pool.</div>
+    <div class="fh"><span class="stepnum" style="background:#0f766e">2</span>HPA baseline: 2 pods already on VPS 1</div>
+    <div class="fl">AWS sets <b>minReplicas 2</b> for gateway-hpa, inventory-hpa and payments-hpa. Two pods are already packed on the first VPS at baseline (2 x 750m = 1500m of 1750m), with no new node and no extra EC2 cost. Target stays 60%; max 4. (Local base starts gateway/inventory at 1 and keeps payments fixed at 1.) Pods are pinned by <span class="mono">nodeSelector</span> to their own pool.</div>
   </div>
   <div class="flow" style="left:1114px;top:1254px;width:428px;height:86px">
-    <div class="fh"><span class="stepnum" style="background:#0f766e">3</span>The 3rd pod stays Pending</div>
-    <div class="fl">The first VPS already runs 2 pods of this service (1500m). A 3rd 750m request would need 2250m, but only 1750m is usable after Calico's 250m request, so the 3rd pod stays Pending.</div>
+    <div class="fh"><span class="stepnum" style="background:#0f766e">3</span>HPA 2→3/4: the extra pod stays Pending</div>
+    <div class="fl">When average CPU stays above 450m, HPA asks for a 3rd replica (it may jump 2→4). The first VPS already runs 2 pods of this service (1500m). A 3rd 750m request would need 2250m, but only 1750m is usable after Calico's 250m request, so the extra pod stays Pending.</div>
   </div>
   <div class="flow" style="left:58px;top:1362px;width:460px;height:86px">
     <div class="fh"><span class="stepnum" style="background:#ea580c">4</span>Cluster Autoscaler picks the pool</div>
@@ -186,16 +187,16 @@
   </div>
   <div class="flow" style="left:586px;top:1362px;width:460px;height:86px">
     <div class="fh"><span class="stepnum" style="background:#ea580c">5</span>CAPA rents another micro VPS</div>
-    <div class="fl">CAPA calls EC2 <span class="mono">RunInstances</span> for another <b>t3.micro</b>. cloud-init runs kubeadm join; kubelet registers the node with the same pool label; AWS CCM sets providerID and marks it Ready.</div>
+    <div class="fl">CAPA calls EC2 <span class="mono">RunInstances</span> for another <b>t3.micro</b>. cloud-init runs kubeadm join; gateway/inventory/payments workers pre-pull their service image in the background via <span class="mono">systemd-run</span> + <span class="mono">ctr images pull</span> (overlaps join, failures harmless, new nodes only). kubelet registers the node with the same pool label; AWS CCM sets providerID and marks it Ready.</div>
   </div>
   <div class="flow" style="left:1114px;top:1362px;width:428px;height:86px">
     <div class="fh"><span class="stepnum" style="background:#ea580c">6</span>Two pods per VPS; then scale-in</div>
-    <div class="fl">kube-scheduler places the 3rd pod on the new micro VPS; the 4th (if reached) packs there too (2 per VPS). Load stops: HPA → 1, remaining pod packs on VPS 1, CA drains the empty node after ~2 min, CAPA terminates it. <b>Baseline 3 service micro VPS + platform returns.</b></div>
+    <div class="fl">kube-scheduler places the 3rd pod on the new micro VPS; the 4th (if reached) packs there too (2 per VPS). Load stops: HPA → 2, two remaining pods pack on VPS 1, CA drains the empty node after ~2 min, CAPA terminates it. <b>Baseline 3 service micro VPS + platform returns.</b></div>
   </div>
-  <div class="small" style="position:absolute;left:58px;top:1462px;width:1484px;z-index:3;color:#334155"><b>Cost:</b> baseline 3 service micro VPS (t3.micro) + 1 platform t3.small + t3.small control plane + manager; max 6 service micro VPS + platform (+3 micro VPS, one each for gateway/inventory/payments), about $14/month each on-demand while running (baseline ~$150-155/month; full scale-out ~$190-195).</div>
-  <div class="small" style="position:absolute;left:58px;top:1478px;width:1484px;z-index:3;color:#334155"><b>Status:</b> two-pods-per-VPS pools, nodeSelectors, CoreDNS pinning, Cluster Autoscaler 3rd-replica EC2 scale-out, Prometheus scraping, live logs, the React storefront/ops dashboard and HAProxy Basic Auth were exercised live on 2026-12-17 (browser check 21/21). The <span class="mono">DB_POOL_MAX</span> pool cap and higher-load throughput still need a deploy and retest; <span class="mono">aws-up.sh</span> end to end remains unexercised.</div>
-  <div class="small" style="position:absolute;left:58px;top:1524px;width:1484px;z-index:3;color:#64748b"><b>Ops UI:</b> React SPA at <span class="mono">https://&lt;API_HOSTNAME&gt;/ops/</span> behind HAProxy Basic Auth (user <span class="mono">ops</span>; credentials generated on the manager, saved locally to gitignored <span class="mono">infra/aws/generated/ops-basic-auth.txt</span>); Prometheus + API reads only, logs stream from the Kubernetes pod-log API.</div>
-  <div class="small" style="position:absolute;left:58px;top:1508px;width:1484px;z-index:3;color:#64748b">Kubeconfig rule: workload objects use <span class="mono">--kubeconfig ~/ecommerce-aws-gcp-azure/infra/aws/generated/ecommerce-workload.kubeconfig</span>; CAPI objects and Cluster Autoscaler use the manager's default K3s kubeconfig (<span class="mono">~/.kube/config</span>).</div>
+  <div class="small" style="position:absolute;left:58px;top:1460px;width:1484px;z-index:3;color:#334155"><b>Cost:</b> baseline 3 service micro VPS (t3.micro, each running 2 pods at HPA min 2) + 1 platform t3.small + t3.small control plane + manager; max 6 service micro VPS + platform (+3 micro VPS, one each for gateway/inventory/payments), about $14/month each on-demand while running (baseline ~$150-155/month; full scale-out ~$190-195). HPA min 2 adds no EC2 cost.</div>
+  <div class="small" style="position:absolute;left:58px;top:1492px;width:1484px;z-index:3;color:#334155"><b>Status:</b> two-pods-per-VPS pools, nodeSelectors, CoreDNS pinning, Cluster Autoscaler EC2 scale-out, Prometheus, live logs, React storefront/ops dashboard and HAProxy Basic Auth were exercised live on 2026-12-17/18. Pool cap verified 20:23 (40 RDS connections max, RDS CPU 37.6%, 5 failed requests, gateway 5xx 0, inventory gRPC errors 0); catalog cache verified 08:43 (160 VUs, 442,898 requests, 99.99% checks, steady p95 below 50 ms); 240 VUs cached at 22:07 reached 1,811.9 req/s 1m max. HPA <span class="mono">minReplicas 2</span> and worker image pre-pull are implemented, not yet live-tested. <span class="mono">aws-up.sh</span> end to end, payments HPA and 320 VUs remain unexercised.</div>
+  <div class="small" style="position:absolute;left:58px;top:1548px;width:1484px;z-index:3;color:#64748b"><b>Ops UI:</b> React SPA at <span class="mono">https://&lt;API_HOSTNAME&gt;/ops/</span> behind HAProxy Basic Auth (user <span class="mono">ops</span>; credentials generated on the manager, saved locally to gitignored <span class="mono">infra/aws/generated/ops-basic-auth.txt</span>); Prometheus + API reads only, logs stream from the Kubernetes pod-log API.</div>
+  <div class="small" style="position:absolute;left:58px;top:1532px;width:1484px;z-index:3;color:#64748b">Kubeconfig rule: workload objects use <span class="mono">--kubeconfig ~/ecommerce-aws-gcp-azure/infra/aws/generated/ecommerce-workload.kubeconfig</span>; CAPI objects and Cluster Autoscaler use the manager's default K3s kubeconfig (<span class="mono">~/.kube/config</span>).</div>
 
   <svg id="arrows" viewBox="0 0 1600 1600" xmlns="http://www.w3.org/2000/svg">
     <defs>

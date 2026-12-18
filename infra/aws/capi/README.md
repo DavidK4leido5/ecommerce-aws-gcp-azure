@@ -40,13 +40,13 @@ Manager EC2 (K3s v1.36.8+k3s1, arm64, Elastic IP) ------------------------------
              v                                 |
 Workload cluster "ecommerce-workload" (K8s v1.35.7, kubeadm on CAPA Ubuntu 24.04 x86_64 AMIs)
   - 1 control plane  t3.small  ("ecommerce-workload-control-plane")
-  - Dedicated VPS pools, UP TO TWO APP PODS PER VPS (750m CPU request each, no anti-affinity), min 1 at baseline:
+  - Dedicated VPS pools, UP TO TWO APP PODS PER VPS (750m CPU request each, no anti-affinity), min 1 node at baseline (HPA minReplicas 2 packs two pods on that node):
       gateway-md    1-2  t3.micro (2 vCPU, 1 GiB)  label ecommerce.microservice=gateway    gateway pods + migrate-gateway
       inventory-md  1-2  t3.micro                  label ecommerce.microservice=inventory  inventory pods + migrate-inventory
       payments-md   1-2  t3.micro                  label ecommerce.microservice=payments   payments pods + migrate-payments
       platform-md   1-1  t3.small (2 vCPU, 2 GiB)  label ecommerce.microservice=platform   NGF controller/data plane, cert-generator, CoreDNS, metrics-server, Prometheus
     (t3.micro/t3.small are x86_64 and Free Tier eligible; CAPA publishes Ubuntu 24.04 AMIs for x86_64 only. No swap: kubelet uses failSwapOn=true.)
-    (App Deployments/Jobs use nodeSelector ecommerce.microservice=<pool>; a 2 vCPU t3.micro fits two 750m-request app pods, so HPA 1->2 packs on the first VPS and a 3rd replica triggers Cluster Autoscaler; platform add-ons are pinned in infra/aws/addons/*-values.yaml, CoreDNS is pinned by install-addons.sh, and lightweight Prometheus is applied there too.)
+    (App Deployments/Jobs use nodeSelector ecommerce.microservice=<pool>; a 2 vCPU t3.micro fits two 750m-request app pods, so the HPA baseline of 2 replicas packs on the first VPS and a 3rd replica triggers Cluster Autoscaler; worker KubeadmConfigTemplates also pre-pull their service image in the background at bootstrap (new nodes only); platform add-ons are pinned in infra/aws/addons/*-values.yaml, CoreDNS is pinned by install-addons.sh, and lightweight Prometheus is applied there too.)
   - add-ons: Calico v3.33.1 CNI, AWS CCM v1.35.3 (CRS), Gateway API v1.7.0,
              NGF 2.9.2 (HTTP NodePort 30080, no TLS on the Gateway),
              metrics-server chart 3.14.0, lightweight Prometheus v3.17.0 (platform node),
@@ -91,7 +91,7 @@ Encrypt certificate; HAProxy proxies plain HTTP to NGF on the workload nodes.
 | API TLS / ACME | **certbot** (Ubuntu package) + Let's Encrypt | Manager bootstrap owns issuance/renewal; HAProxy :443 serves the LE certificate for `API_HOSTNAME`; :80 serves ACME HTTP-01 and redirects to HTTPS. Owned by Terraform/cloud-init, not by these scripts. |
 | metrics-server | chart **3.14.0** | Same version as local; `--kubelet-insecure-tls` because kubeadm kubelet serving certs are self-signed (HPA needs metrics). |
 | Prometheus | **v3.17.0** | Lightweight single pod from `infra/aws/addons/prometheus.yaml`, pinned to `platform-md` in namespace `observability`; scrapes only app pods (`metrics=enabled`, port `http`, `/metrics`, 15s), 6 h / 350 MB retention. Used by the gateway `/api/ops/metrics` endpoint. No Loki or Grafana on AWS. |
-| Cluster Autoscaler | **v1.35.3** | Open-source `kubernetes/autoscaler` (Apache-2.0, not an AWS-managed service), run on the manager; scales the dedicated CAPI MachineDeployment pools (gateway-md 1-2, inventory-md 1-2, payments-md 1-2, platform-md 1-1): 3 -> 6 service `t3.micro` workers plus one `t3.small` platform node. Up to two app pods run per 2 vCPU VPS (2 x 750m = 1500m of 1750m usable after Calico's 250m request), so HPA 1->2 adds no node; a 3rd replica stays Pending on CPU requests (2250m > 1750m) until CA adds a node. MachineDeployments carry `capacity.cluster-autoscaler.kubernetes.io/{cpu,memory,labels}` annotations (cpu 1750m fits two 750m pods, not a third) so the CAPI provider's template nodes match each pod's nodeSelector. Installed by default via `install-addons.sh`; opt out with `--without-cluster-autoscaler`. |
+| Cluster Autoscaler | **v1.35.3** | Open-source `kubernetes/autoscaler` (Apache-2.0, not an AWS-managed service), run on the manager; scales the dedicated CAPI MachineDeployment pools (gateway-md 1-2, inventory-md 1-2, payments-md 1-2, platform-md 1-1): 3 -> 6 service `t3.micro` workers plus one `t3.small` platform node. Up to two app pods run per 2 vCPU VPS (2 x 750m = 1500m of 1750m usable after Calico's 250m request), so the HPA baseline of 2 adds no node; a 3rd replica stays Pending on CPU requests (2250m > 1750m) until CA adds a node. MachineDeployments carry `capacity.cluster-autoscaler.kubernetes.io/{cpu,memory,labels}` annotations (cpu 1750m fits two 750m pods, not a third) so the CAPI provider's template nodes match each pod's nodeSelector. Installed by default via `install-addons.sh`; opt out with `--without-cluster-autoscaler`. |
 
 ## Why AWS CCM / providerID is required
 
@@ -250,7 +250,28 @@ bash infra/aws/scripts/init-rds.sh
 bash infra/aws/scripts/deploy-app.sh
 ```
 
-Cluster Autoscaler is installed by default in step 3 (open-source `kubernetes/autoscaler` on the manager; opt out with `--without-cluster-autoscaler`). To reinstall it or refresh its workload-kubeconfig Secret after rotating the kubeconfig, run `bash infra/aws/scripts/install-cluster-autoscaler.sh`. Requires the workload kubeconfig from step 2. The AWS overlay requests 750m CPU (1500m limit) and HPA max 4 for all three services (gateway/inventory/payments), pins each service's pods (and migration Job) to its own `t3.micro` pool via `nodeSelector: ecommerce.microservice=<pool>`, and has no required `podAntiAffinity`: two 750m pods fit on one `t3.micro` (2 x 750m = 1500m of 1750m usable), while a 3rd stays Pending (2250m > 1750m). The 2nd replica therefore packs onto the first VPS; at a 3rd replica Cluster Autoscaler raises that pool's MachineDeployment 1 -> 2 and CAPA adds a second `t3.micro`, where the 3rd and 4th pods schedule (2 per VPS). Baseline: 3 service micro VPS + 1 `t3.small` platform node; max: 6 service micro VPS + platform (4 -> 7 workers). Rolling updates use maxSurge 0 / maxUnavailable 1. This path was exercised live on 2026-12-17 for gateway and inventory (2->4 Pending, `TriggeredScaleUp` on the Pending pods, two new nodes, 4/4 ready pods per service, scale-in to 5 nodes); the payments HPA and the `DB_POOL_MAX` pool-cap retest are still outstanding.
+Cluster Autoscaler is installed by default in step 3 (open-source `kubernetes/autoscaler` on the manager; opt out with `--without-cluster-autoscaler`). To reinstall it or refresh its workload-kubeconfig Secret after rotating the kubeconfig, run `bash infra/aws/scripts/install-cluster-autoscaler.sh`. Requires the workload kubeconfig from step 2. The AWS overlay requests 750m CPU (1500m limit) at a 60% CPU target and sets HPA `minReplicas: 2`, `maxReplicas: 4` for all three services (gateway/inventory/payments). It pins each service's pods (and migration Job) to its own `t3.micro` pool via `nodeSelector: ecommerce.microservice=<pool>` and has no required `podAntiAffinity`: two 750m pods fit on one `t3.micro` (2 x 750m = 1500m of 1750m usable), while a 3rd stays Pending (2250m > 1750m). Baseline is therefore 2 pods packed on the first VPS per service, with no extra VPS cost; when HPA asks for a 3rd replica (it may jump to 4) Cluster Autoscaler raises that pool's MachineDeployment 1 -> 2 and CAPA adds a second `t3.micro`, where the 3rd and 4th pods schedule (2 per VPS). Baseline: 3 service micro VPS + 1 `t3.small` platform node; max: 6 service micro VPS + platform (4 -> 7 workers). Rolling updates use maxSurge 0 / maxUnavailable 1. The 19:05 run on 2026-12-17 exercised this two-pods-per-VPS scale-out for gateway and inventory (Pending, `TriggeredScaleUp`, two new nodes, 4/4 ready pods, scale-in to 5 nodes). Later runs: 20:23 verified the `DB_POOL_MAX` cap (5 failed requests, 40 RDS connections, RDS CPU 37.6%, 0 gateway 5xx, 0 inventory gRPC errors); 22:07 was a 240 VU cached run (1,246.2 req/s avg, 1 failed request); 08:43 on 2026-12-18 verified the cached catalog at 160 VUs (442,898 requests, 1,005.8 req/s avg, about 1.3k peak, steady p95 below 50 ms) but still used HPA min 1. The payments HPA, 320 VUs and the new HPA min 2 baseline and worker pre-pull are not yet live-tested.
+
+### Applying the HPA min 2 and worker pre-pull update (existing cluster, no teardown)
+
+Both changes are in the working tree and take effect without destroying the cluster. On the manager, from the repo root after `git pull --ff-only`:
+
+```bash
+# 1) HPA minReplicas 2 via the AWS overlay (full deploy alternative: bash infra/aws/scripts/deploy-app.sh)
+kubectl --kubeconfig ~/ecommerce-aws-gcp-azure/infra/aws/generated/ecommerce-workload.kubeconfig apply -k infra/k8s/overlays/aws
+
+# 2) Worker image pre-pull: re-render the CAPI templates and apply them on the manager
+bash infra/aws/capi/render-cluster.sh
+KUBECONFIG="$HOME/.kube/config" kubectl apply -f infra/aws/generated/capi-rendered/cluster.yaml
+
+# Verify
+kubectl --kubeconfig ~/ecommerce-aws-gcp-azure/infra/aws/generated/ecommerce-workload.kubeconfig -n ecommerce get hpa
+KUBECONFIG="$HOME/.kube/config" kubectl -n capi get kubeadmconfigtemplate gateway-md inventory-md payments-md -o yaml | grep -n 'prepull-'
+```
+
+- `apply-cluster.sh` renders only when `infra/aws/generated/capi-rendered/cluster.yaml` is missing, so run `render-cluster.sh` explicitly after pulling template changes and re-run both if the template changes again.
+- The pre-pull is a `preKubeadmCommands` `systemd-run --no-block` transient unit on the gateway/inventory/payments worker templates. It runs `/usr/local/bin/ctr -n k8s.io images pull ghcr.io/davidk4leido5/ecommerce-<service>:latest` with 5 attempts (5s apart), overlaps kubeadm join and never blocks it (a failed pull only fails that unit). Existing workers do not rerun it; it applies to new workers created after the updated KubeadmConfigTemplate is applied. No cluster destroy, warm spare or prewarm node is involved. Trigger a scale-out to exercise it and inspect `systemctl status prepull-<service>-image` on the new node.
+- Expected retest after applying: baseline HPA 2/2, then HPA 2->3/4, 3rd pod Pending, `EVENT [TriggeredScaleUp]`, `NODE +`, 4/4 Ready, scale-in to 2/2. Run 160 VUs for the regression; optional 240 VUs (already measured at 22:07) and 320 VUs (not yet run).
 
 ### What each step does and what to expect
 
@@ -533,22 +554,29 @@ run.
    gateway 1->2 and inventory 1->2 packed on the first VPS, 2->4/2->3 Pending triggered
    `TriggeredScaleUp`, two new `t3.micro` nodes joined (`ip-10-30-0-65` gateway,
    `ip-10-30-0-47` inventory), all 4 pods per service became Ready, and scale-in returned
-   to the 5-node baseline. Payments HPA and the `DB_POOL_MAX` pool-cap retest are still
-   outstanding. It
+   to the 5-node baseline. The 20:23 run verified the `DB_POOL_MAX` cap and the 08:43
+   cached run verified the catalog cache; the payments HPA, 320 VUs, the HPA
+   `minReplicas: 2` baseline and the worker image pre-pull are still not live-tested. It
    scales MachineDeployments only after HPA-scaled pods stay Pending. The AWS overlay
-   uses 750m CPU requests / 1500m limits and HPA max 4 for each of gateway, inventory and
-   payments (`payments-hpa.yaml` is AWS-only; base local keeps payments at 1). It pins
+   uses 750m CPU requests / 1500m limits, HPA min 2 / max 4 and a 60% target for each of
+   gateway, inventory and payments (`payments-hpa.yaml` is AWS-only; base local starts
+   gateway/inventory at 1 and keeps payments at 1). It pins
    each app Deployment/Job to its pool with `nodeSelector: ecommerce.microservice=<pool>`
    and removes required anti-affinity. A 2 vCPU `t3.micro` (2000m allocatable) minus
    Calico's 250m DaemonSet request leaves 1750m for app pods: 2 x 750m = 1500m fits, a
-   3rd 750m pod does not (2250m > 1750m). HPA 1->2 therefore packs the 2nd replica onto
-   the first VPS with no new node; when HPA asks for a 3rd replica, it stays Pending and
-   Cluster Autoscaler raises that service's MachineDeployment 1 -> 2, CAPA launches a new
+   3rd 750m pod does not (2250m > 1750m). Baseline 2 replicas therefore pack onto the
+   first VPS with no new node and no extra EC2 cost; when HPA asks for a 3rd replica, it
+   stays Pending and Cluster Autoscaler raises that service's MachineDeployment 1 -> 2, CAPA launches a new
    `t3.micro`, and the 3rd and 4th replicas schedule there (2 per VPS). MachineDeployment
    bounds are gateway-md 1-2, inventory-md 1-2, payments-md 1-2, platform-md 1-1:
    baseline 3 service `t3.micro` + 1 `t3.small` platform, max 6 service `t3.micro` +
    platform. Rolling updates use maxSurge 0 / maxUnavailable 1 so a single-node pool
    never creates a 3rd Pending pod (maxSurge 1 would trigger CA during a normal rollout).
+   Each worker KubeadmConfigTemplate for gateway, inventory and payments also runs a
+   non-blocking `preKubeadmCommands` `systemd-run ... ctr -n k8s.io images pull ...` job at
+   bootstrap; it overlaps kubeadm join, retries 5 times, and a failure is harmless. It
+   applies only to new workers created after the CAPI template is rendered and applied
+   (existing nodes keep running); no warm spare or prewarm node is used.
    Each MachineDeployment has `capacity.cluster-autoscaler.kubernetes.io/` annotations:
    `cpu: 1750m` (fits two 750m pods, not a third), `memory: 768Mi` (1600Mi and t3.small
    for platform), `labels: ecommerce.microservice=<pool>`. The CAPI provider's scale-up

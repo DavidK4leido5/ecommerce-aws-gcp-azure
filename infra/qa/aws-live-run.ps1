@@ -237,14 +237,15 @@ Start-Sleep -Seconds 8
 $watchText = ''
 if (Test-Path -LiteralPath $watchLog) { $watchText = Get-Content -LiteralPath $watchLog -Raw -ErrorAction SilentlyContinue }
 # Node scale-out requires a new VPS: NODE +, or pod/HPA counts above 2 (the 3rd/4th replica
-# stays Pending while Cluster Autoscaler adds a node). HPA -> 2/2 and PODS -> 2 now mean
-# two pods packed on the first VPS and add no node, so they are not scale-out. Cluster
-# Autoscaler's TriggeredScaleUp event appears on the Pending pod in the events feed the
-# watcher reads (19:05 run: gateway 19:07:06, inventory 19:07:24), so EVENT [TriggeredScaleUp]
-# is an earlier scale-out signal. NODE + remains the definitive proof that a VPS was added.
+# stays Pending while Cluster Autoscaler adds a node). The baseline is HPA min 2: a steady
+# HPA 2/2 and PODS 2 mean two pods share the first VPS, which is healthy and adds no node,
+# so they are not scale-out. Cluster Autoscaler's TriggeredScaleUp event appears on the
+# Pending pod in the events feed the watcher reads (19:05 run: gateway 19:07:06, inventory
+# 19:07:24), so EVENT [TriggeredScaleUp] is an earlier scale-out signal. NODE + remains the
+# definitive proof that a VPS was added.
 $scaleOutSeen = $watchText -match 'NODE \+|EVENT \[TriggeredScaleUp\]|PODS .* -> (?:3|4)|HPA .* -> \d+/[34]'
 if (-not $scaleOutSeen) {
-    Write-Host '[orchestrator] No node scale-out lines (NODE +, EVENT [TriggeredScaleUp], or pods/HPA above 2) seen in the watcher log; asking watcher to stop after a short settle so teardown is not delayed. If the HPA only reached 2 replicas, that packs two pods on one VPS; rerun with a higher -PeakVus (for example 240) to exercise a new VPS.'
+    Write-Host '[orchestrator] No node scale-out lines (NODE +, EVENT [TriggeredScaleUp], or pods/HPA above 2) seen in the watcher log; asking watcher to stop after a short settle so teardown is not delayed. HPA 2/2 is the healthy min-2 baseline (two pods share the first VPS); only a 3rd+ replica needs a new VPS. Rerun with a higher -PeakVus (for example 240) to exercise Cluster Autoscaler.'
     Set-Content -LiteralPath $stopFile -Value 'stop' -Encoding ASCII
     $null = Wait-Job -Job $watchJob -Timeout 45
 } else {
@@ -287,7 +288,7 @@ if (Test-Path -LiteralPath $watchJson) {
             if ($triggered -gt 0) {
                 Write-Host '  [WARN] TriggeredScaleUp was recorded, but no NODE + appeared in this watcher window: Cluster Autoscaler requested a new VPS; it may still be joining. Check the tail of watch.log, CAPI MachineDeployments and Cluster Autoscaler logs.' -ForegroundColor Yellow
             } else {
-                Write-Host '  [WARN] No NODE + recorded: replicas may have packed onto the existing VPS only (healthy 2-pods/VPS state, not a node scale-out). To exercise Cluster Autoscaler, rerun with a higher -PeakVus (for example 240) or lower -ThinkTimeMs.' -ForegroundColor Yellow
+                Write-Host '  [WARN] No NODE + recorded: replicas may have stayed at the 2-replica baseline (two pods share the first VPS, which is healthy, not a node scale-out). To exercise Cluster Autoscaler, rerun with a higher -PeakVus (for example 240) or lower -ThinkTimeMs.' -ForegroundColor Yellow
             }
         }
         $finalNodeText = ($evidence.final.nodeCounts.PSObject.Properties | ForEach-Object { $_.Name + '=' + $_.Value }) -join ', '

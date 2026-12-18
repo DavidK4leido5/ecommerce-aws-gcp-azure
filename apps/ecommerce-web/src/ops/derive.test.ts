@@ -59,7 +59,7 @@ function hpa(service: ServiceName, current: number, desired: number, overrides: 
     service,
     currentReplicas: current,
     desiredReplicas: desired,
-    minReplicas: 1,
+    minReplicas: 2,
     maxReplicas: 4,
     targetCpuUtilization: 60,
     currentCpuUtilization: 24,
@@ -83,11 +83,14 @@ function baseline(): OpsOverview {
     nodes: BASELINE_NODES.map((item) => ({ ...item })),
     pods: [
       pod('gateway-6d9f-abcde', 'gateway', 'ip-10-30-1-11'),
+      pod('gateway-6d9f-55555', 'gateway', 'ip-10-30-1-11'),
       pod('inventory-6d9f-11111', 'inventory', 'ip-10-30-1-12'),
+      pod('inventory-6d9f-66666', 'inventory', 'ip-10-30-1-12'),
       pod('payments-6d9f-22222', 'payments', 'ip-10-30-1-13'),
+      pod('payments-6d9f-33333', 'payments', 'ip-10-30-1-13'),
       pod('ngf-7c9d-33333', 'ingress', 'ip-10-30-0-20'),
     ],
-    hpas: [hpa('gateway', 1, 1), hpa('inventory', 1, 1), hpa('payments', 1, 1)],
+    hpas: [hpa('gateway', 2, 2), hpa('inventory', 2, 2), hpa('payments', 2, 2)],
     deployments: [],
     events: [],
   };
@@ -98,7 +101,7 @@ function scaled(): OpsOverview {
   next.timestamp = '2026-12-17T05:40:02.000Z';
   next.nodes.push(node('ip-10-30-2-88', 'payments', { zone: 'ap-southeast-1b' }));
   next.pods.push(pod('payments-7c9d-44444', 'payments', 'ip-10-30-2-88'));
-  next.hpas = [hpa('gateway', 1, 1), hpa('inventory', 1, 1), hpa('payments', 2, 2)];
+  next.hpas = [hpa('gateway', 2, 2), hpa('inventory', 2, 2), hpa('payments', 3, 3)];
   return next;
 }
 
@@ -107,13 +110,13 @@ describe('diffOverviews', () => {
     const diff = diffOverviews(baseline(), scaled(), 1765940402000);
     expect(diff.addedNodes).toEqual(['ip-10-30-2-88']);
     expect(diff.events.map((event) => event.title)).toEqual([
-      'payments pods 1 → 2',
+      'payments pods 2 → 3',
       'payments VPS 1 → 2',
       'payments pod 44444 created',
     ]);
     expect(diff.events[0]).toMatchObject({ direction: 'up', service: 'payments' });
     expect(diff.events[0].detail).toContain('new pod 44444');
-    expect(diff.events[0].detail).toContain('desired 2');
+    expect(diff.events[0].detail).toContain('desired 3');
     expect(diff.events[1]).toMatchObject({ direction: 'up', service: 'payments' });
     expect(diff.events[1].detail).toBe('new node ip-10-30-2-88');
     expect(diff.events[2].detail).toContain('phase Running');
@@ -129,7 +132,7 @@ describe('diffOverviews', () => {
     const diff = diffOverviews(scaled(), baseline(), 2000);
     expect(diff.addedNodes).toEqual([]);
     expect(diff.events.map((event) => event.title)).toEqual([
-      'payments pods 2 → 1',
+      'payments pods 3 → 2',
       'payments VPS 2 → 1',
       'payments pod 44444 removed',
     ]);
@@ -254,19 +257,18 @@ describe('autoscaling state', () => {
     expect(isAutoscalingNow(scaled())).toBe(true);
   });
 
-  it('flags an HPA that is behind its running pods as scaling to a higher count', () => {
+  it('flags an HPA whose desired replicas exceed the running baseline pods as scaling to a higher count', () => {
     const overview = baseline();
-    overview.hpas = [hpa('gateway', 1, 1), hpa('inventory', 1, 1), hpa('payments', 1, 2, { currentCpuUtilization: 88 })];
+    overview.hpas = [hpa('gateway', 2, 2), hpa('inventory', 2, 2), hpa('payments', 2, 3, { currentCpuUtilization: 88 })];
     const payments = buildPools(overview).find((pool) => pool.service === 'payments');
-    expect(payments?.scalingLabel).toBe('Scaling to 2');
+    expect(payments?.scalingLabel).toBe('Scaling to 3');
     expect(isAutoscalingNow(overview)).toBe(true);
   });
 
-  it('keeps two pods on one VPS without scaling and counts both on the node', () => {
+  it('keeps the two baseline pods on one VPS without scaling and counts both on the node', () => {
     const overview = baseline();
-    overview.pods.push(pod('payments-6d9f-33333', 'payments', 'ip-10-30-1-13'));
-    overview.hpas = [hpa('gateway', 1, 1), hpa('inventory', 1, 1), hpa('payments', 2, 2)];
     const payments = buildPools(overview).find((pool) => pool.service === 'payments');
+    expect(payments?.hpa?.minReplicas).toBe(2);
     expect(payments?.nodes).toHaveLength(1);
     expect(payments?.pods).toHaveLength(2);
     expect(podsOnNode(payments?.pods ?? [], 'ip-10-30-1-13')).toHaveLength(2);
@@ -279,19 +281,18 @@ describe('autoscaling state', () => {
 
   it('treats a 3rd Pending replica as scaling, then two VPS as scaled out', () => {
     const pending = baseline();
-    pending.pods.push(pod('payments-6d9f-33333', 'payments', 'ip-10-30-1-13'));
     pending.pods.push(pod('payments-6d9f-44444', 'payments', null, { phase: 'Pending', ready: false }));
-    pending.hpas = [hpa('gateway', 1, 1), hpa('inventory', 1, 1), hpa('payments', 3, 3)];
+    pending.hpas = [hpa('gateway', 2, 2), hpa('inventory', 2, 2), hpa('payments', 3, 3)];
     const scaling = buildPools(pending).find((pool) => pool.service === 'payments');
     expect(scaling?.nodes).toHaveLength(1);
+    expect(scaling?.runningPods).toBe(2);
     expect(scaling?.scalingLabel).toBe('Scaling to 3');
     expect(isAutoscalingNow(pending)).toBe(true);
 
     const spread = baseline();
     spread.nodes.push(node('ip-10-30-2-88', 'payments'));
-    spread.pods.push(pod('payments-6d9f-33333', 'payments', 'ip-10-30-1-13'));
     spread.pods.push(pod('payments-6d9f-44444', 'payments', 'ip-10-30-2-88'));
-    spread.hpas = [hpa('gateway', 1, 1), hpa('inventory', 1, 1), hpa('payments', 3, 3)];
+    spread.hpas = [hpa('gateway', 2, 2), hpa('inventory', 2, 2), hpa('payments', 3, 3)];
     const scaledOut = buildPools(spread).find((pool) => pool.service === 'payments');
     expect(scaledOut?.nodes).toHaveLength(2);
     expect(scaledOut?.runningPods).toBe(3);
@@ -300,15 +301,24 @@ describe('autoscaling state', () => {
   });
 
   it('sums KPIs, falls back to the documented 3/6 VPS envelope, and tolerates null metrics', () => {
+    const base = buildKpis(baseline(), null);
+    expect(base.serviceVps).toBe(3);
+    expect(base.vpsBaseline).toBe(3);
+    expect(base.vpsMax).toBe(6);
+    expect(base.runningPods).toBe(6);
+    expect(base.hpaCurrent).toBe(6);
+    expect(base.hpaDesired).toBe(6);
+    expect(base.scalingNow).toBe(false);
+
     const kpis = buildKpis(scaled(), null);
     expect(kpis.serviceVps).toBe(4);
     expect(kpis.vpsBaseline).toBe(3);
     expect(kpis.vpsMax).toBe(6);
-    expect(kpis.runningPods).toBe(4);
-    expect(kpis.readyPods).toBe(4);
-    expect(kpis.totalAppPods).toBe(4);
-    expect(kpis.hpaCurrent).toBe(4);
-    expect(kpis.hpaDesired).toBe(4);
+    expect(kpis.runningPods).toBe(7);
+    expect(kpis.readyPods).toBe(7);
+    expect(kpis.totalAppPods).toBe(7);
+    expect(kpis.hpaCurrent).toBe(7);
+    expect(kpis.hpaDesired).toBe(7);
     expect(kpis.gatewayRps).toBeNull();
     expect(kpis.scalingNow).toBe(true);
 
@@ -339,7 +349,7 @@ describe('small helpers', () => {
     let samples = { gateway: [], inventory: [], payments: [] } as ReturnType<typeof appendCpuSamples>;
     for (let index = 0; index < 35; index += 1) {
       const overview = baseline();
-      overview.hpas = [hpa('gateway', 1, 1, { currentCpuUtilization: index }), hpa('inventory', 1, 1), hpa('payments', 1, 1)];
+      overview.hpas = [hpa('gateway', 2, 2, { currentCpuUtilization: index }), hpa('inventory', 2, 2), hpa('payments', 2, 2)];
       samples = appendCpuSamples(samples, overview, index);
     }
     expect(samples.gateway).toHaveLength(30);

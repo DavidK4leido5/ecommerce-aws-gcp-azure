@@ -748,6 +748,26 @@ async function runOps(browser) {
       if (readyNodes.length === 0) throw new Error('no VPS node card shows VPS, Ready and CPU (inspected ' + nodeCount + ' node cards)');
       return 'HPA target 60% on ' + targetPools.join(', ') + '; ' + readyNodes.length + ' Ready VPS node card(s) with CPU (' + readyNodes.slice(0, 4).join(', ') + ')';
     });
+    await check('Topology shows the HPA min 2 / max 4 baseline', async () => {
+      const pools = page.locator('.ops-pool');
+      const poolCount = await pools.count();
+      if (poolCount === 0) throw new Error('no service pools found');
+      const checked = [];
+      for (let i = 0; i < poolCount; i += 1) {
+        const pool = pools.nth(i);
+        if ((await pool.locator('.ops-hpa:not(.ops-hpa--empty)').count()) === 0) continue;
+        const service = oneLine(await pool.locator('h4').innerText().catch(() => 'pool ' + i));
+        const cells = (await pool.locator('.ops-hpa-cell-sub').allInnerTexts().catch(() => [])).map((text) => oneLine(text));
+        const replicas = cells.find((text) => /current\s*→\s*desired/i.test(text)) || cells[0] || '';
+        if (!/min\s+2\b/i.test(replicas) || !/max\s+4\b/i.test(replicas)) {
+          throw new Error(service + ' HPA replica readout does not show min 2 / max 4: ' + JSON.stringify(replicas));
+        }
+        checked.push(service);
+      }
+      if (checked.length === 0) throw new Error('no HPA replica readouts found to verify min 2 / max 4');
+      visible.hpaMin2 = checked.length;
+      return 'HPA readouts show min 2 / max 4 on ' + checked.join(', ');
+    });
     await check('Topology states the 2-pods-per-VPS model and HPA averaging rule', async () => {
       const hint = oneLine(await page.locator('.ops-cluster-hint').innerText().catch(() => ''));
       if (!/up to 2 app pods per VPS/i.test(hint)) {
@@ -778,6 +798,12 @@ async function runOps(browser) {
           }
           if (!/750m per pod/i.test(note)) {
             throw new Error(service + ' HPA note does not state the 750m pod CPU request: ' + JSON.stringify(note.slice(0, 240)));
+          }
+          if (!/\btwo baseline replicas\b/i.test(note)) {
+            throw new Error(service + ' HPA note does not state the 2-replica baseline: ' + JSON.stringify(note.slice(0, 240)));
+          }
+          if (/1 to 2 replica/i.test(note)) {
+            throw new Error(service + ' HPA note still describes a 1 to 2 replica increase: ' + JSON.stringify(note.slice(0, 240)));
           }
           if (!/3rd replica \(Pending\) triggers a new VPS/i.test(note)) {
             throw new Error(service + ' HPA note does not describe the 3rd replica Pending -> new VPS behavior: ' + JSON.stringify(note.slice(0, 240)));
@@ -813,7 +839,7 @@ async function runOps(browser) {
         }
       }
       if (notes === 0) throw new Error('no service pool shows the HPA averaging note');
-      return 'Up to 2 app pods per VPS on ' + poolCount + ' pool headers; ' + notes + ' HPA averaging note(s) with 750m requests; ' + nodesChecked + ' VPS node card(s), ' + podsChecked + ' app pod chip(s), none above 2 per VPS';
+      return 'Up to 2 app pods per VPS on ' + poolCount + ' pool headers; ' + notes + ' HPA averaging note(s) with 750m requests and the 2-replica baseline; ' + nodesChecked + ' VPS node card(s), ' + podsChecked + ' app pod chip(s), none above 2 per VPS';
     });
     await check('Service metrics shows 7 chart panels with Prometheus live', async () => {
       const section = page.locator('.ops-metrics');
